@@ -1,0 +1,12 @@
+[Unit]
+Description=Transcriptions live → Hindsight
+
+[Service]
+Type=simple
+WorkingDirectory=/home/cyril/frigate
+ExecStart=/usr/bin/python3 /home/cyril/frigate/frigate-transcriptions.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

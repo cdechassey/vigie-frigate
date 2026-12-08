@@ -1,0 +1,12 @@
+vehicules:
+- desc: Volkswagen Golf bleu foncé/noire, salie de boue, stationnée sur la pelouse
+  ajoute: '2026-12-08'
+- desc: 4x4 blanc garé sous le carport
+  ajoute: '2026-12-08'
+- desc: voiture grise garée sous le carport
+  ajoute: '2026-12-08'
+- desc: remorque bâchée à droite du carport
+  ajoute: '2026-12-08'
+- desc: Véhicule de couleur sombre en mouvement sur l'allée gravillonnée
+  ajoute: '2026-12-08'
+personnes: []

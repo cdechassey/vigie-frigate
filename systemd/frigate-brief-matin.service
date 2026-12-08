@@ -1,0 +1,8 @@
+[Unit]
+Description=Brief matinal des caméras (24 h)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cyril/frigate
+ExecStart=/usr/bin/python3 /home/cyril/frigate/frigate-briefs.py --matin
+TimeoutStartSec=300

@@ -1,0 +1,14 @@
+[Unit]
+Description=Alertes caméras Frigate -> brief Telegram
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=cyril
+ExecStart=/usr/bin/python3 /home/cyril/frigate/frigate-alerts.py
+Restart=always
+RestartSec=15
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

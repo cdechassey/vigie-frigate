@@ -1,0 +1,77 @@
+# Plan des lieux — 23 Rue de Rosières
+# Vérifié sur les vues live des caméras (08/12/2026). Éditable librement :
+# ce que tu écris ici enrichit ce que disent les alertes.
+
+adresse: 23 Rue de Rosières
+
+# Repères physiques du terrain
+reperes:
+  portail: >-
+    Entrée du terrain (piétons et véhicules), au sud-ouest de la cour.
+    Qui arrive de la rue passe forcément par là. L'allée carrossable en gravier
+    mène du portail à la maison (~44 m, direction nord-est).
+  porte_entree: >-
+    Porte d'entrée de la maison en pierre, au nord-est du portail, au sud du
+    carport (~13 m). La maison est le grand bâtiment en pierre visible depuis
+    la Panoramique à droite de la cour.
+  carport: >-
+    Abri voiture (toit rouge) juste au nord de la maison, côté poulailler.
+    Des véhicules y stationnent (4x4 blanc, voiture grise) et on se gare aussi
+    sur la pelouse à côté (Golf bleu foncé).
+  atelier: >-
+    Bâtiment en brique et bois à l'ouest de la cour, à gauche en entrant par le
+    portail. Contient bois de chauffage, établi, machines.
+  poulailler: >-
+    Poulailler au nord-est du terrain, derrière la maison, à l'écart, près du
+    carport et d'une remorque bâchée.
+  portillon_blanc: >-
+    Portillon blanc en bois dans un mur de pierre près d'une dépendance en
+    brique, vu par le PTZ. Accès secondaire intérieur.
+
+# Caméras : position + couverture RÉELLE (vérifiée sur vues live du 08/12/2026)
+cameras:
+  cam_104:
+    nom: PTZ
+    position: près de la maison, double objectif, orientable à distance
+    couvre: >-
+      DEUX vues : (1) grand angle = vue d'ensemble du jardin ouest, pelouse,
+      atelier (bâtiment brique) au fond avec son portillon blanc, haies ;
+      (2) téléobjectif = vue rapprochée, pointée par l'auto-tracking ou à
+      distance. En cas de doute sur l'orientation du téléobjectif, le dire.
+  cam_104_zoom:
+    nom: PTZ Zoom
+    position: même caméra que PTZ, objectif téléobjectif
+    couvre: >-
+      le zoom du PTZ : vue rapprochée sur ce que la caméra suit (visage,
+      véhicule, plaque). La vue bouge avec l'auto-tracking.
+  cam_150:
+    nom: Panoramique
+    position: à l'ouest de la cour, près de l'atelier, vue 180°
+    couvre: >-
+      vue panoramique fixe de toute la cour centrale en gravier : l'atelier et
+      son tas de bois à gauche, la cour avec la remorque au centre, la MAISON
+      en pierre et l'allée d'accès à droite, la haie et l'allée qui continue
+      derrière. Le portail d'entrée est derrière cette caméra (sud-ouest) :
+      qui entre apparaît au premier plan et se dirige vers la maison (droite/fond).
+  cam_106:
+    nom: Atelier
+    position: À L'INTÉRIEUR de l'atelier
+    couvre: >-
+      filme l'INTÉRIEUR de l'atelier : établi, étagères d'outils à gauche,
+      machine à bois à droite, portes-fenêtres en bois au fond donnant sur
+      l'extérieur (bois empilés, brouette visibles). Toute personne visible ici
+      est DANS l'atelier, pas dans la cour.
+  cam_147:
+    nom: Poulailler
+    position: au poulailler, nord-est du terrain, en hauteur
+    couvre: >-
+      vue d'ensemble en temps réel (grand angle) : le carport (toit rouge) à
+      gauche avec les véhicules stationnés (4x4 blanc, voiture grise), les
+      stationnements sur la pelouse (souvent une Golf bleu foncé), le mur en
+      pierre, la remorque bâchée à droite et le coin broussailles.
+  cam_147_zoom:
+    nom: Poulailler Zoom
+    position: même caméra que Poulailler, objectif téléobjectif
+    couvre: >-
+      le téléobjectif du TrackMix : vue rapprochée pilotée par l'auto-tracking
+      (zoom sur ce qui bouge : personne, véhicule). Idéal pour les détails.

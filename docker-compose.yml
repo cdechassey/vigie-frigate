@@ -1,0 +1,19 @@
+services:
+  frigate:
+    container_name: frigate
+    image: ghcr.io/blakeblackshear/frigate:stable
+    restart: unless-stopped
+    stop_grace_period: 30s
+    shm_size: "256mb"
+    network_mode: host
+    volumes:
+      - ./config:/config
+      - ./media:/media/frigate
+      - ./patches/audio_transcription.py:/opt/frigate/frigate/data_processing/real_time/audio_transcription.py:ro
+      - type: tmpfs
+        target: /tmp/cache
+        tmpfs:
+          size: 500000000
+    environment:
+      FRIGATE_RTSP_USER: ${FRIGATE_RTSP_USER}
+      FRIGATE_RTSP_PASSWORD: ${FRIGATE_RTSP_PASSWORD}

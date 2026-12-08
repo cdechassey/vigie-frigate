@@ -1,0 +1,720 @@
+#!/usr/bin/env python3
+"""Alertes caméras : brief type « Panoramic — 5008 entre dans la propriété; plaque: AG-565-FG ».
+
+Lit les événements Frigate, les enrichit (plaque LPR, visage reconnu, description
+IA vision via OpenRouter) et envoie un brief Telegram. Réglages : ~/frigate/alerts.yml.
+Secrets lus dans ~/.hermes/.env (jamais affichés).
+"""
+import json
+import os
+import re
+import sys
+import time
+import base64
+import urllib.request
+
+import yaml  # noqa: PyYAML présent sur le système
+
+HOME = os.path.expanduser("~")
+FRIGATE_API = "http://127.0.0.1:5000"
+SETTINGS_PATH = os.path.join(HOME, "frigate", "alerts.yml")
+STATE_PATH = os.path.join(HOME, "frigate", "alerts_state.json")
+LIEUX_PATH = os.path.join(HOME, "frigate", "lieux.yml")
+HERMES_ENV = os.path.join(HOME, ".hermes", ".env")
+
+OBJ_FR = {"person": "Personne", "car": "Véhicule", "cat": "Chat", "dog": "Chien",
+          "package": "Colis", "motorcycle": "Moto", "bicycle": "Vélo"}
+OBJ_EMOJI = {"person": "🚶", "car": "🚗", "cat": "🐈", "dog": "🐕", "package": "📦",
+             "motorcycle": "🏍️", "bicycle": "🚲"}
+
+
+def load_lieux():
+    try:
+        with open(LIEUX_PATH) as f:
+            return yaml.safe_load(f) or {}
+    except Exception:
+        return {}
+
+
+def plan_texte(lieux, cam):
+    """Texte du plan des lieux pour le prompt IA."""
+    if not lieux:
+        return ""
+    lines = []
+    addr = lieux.get("adresse")
+    if addr:
+        lines.append(f"Propriété : {addr}.")
+    for name, desc in (lieux.get("reperes") or {}).items():
+        d = " ".join(str(desc).split())
+        lines.append(f"- {name.replace('_', ' ')} : {d}")
+    cams = (lieux.get("cameras") or {}).get(cam) or {}
+    if cams:
+        lines.append(f"Vous voyez la caméra « {cams.get('nom', cam)} » "
+                     f"({(' '.join(str(cams.get('position', '')).split()))}). "
+                     f"Elle couvre : {' '.join(str(cams.get('couvre', '')).split())}")
+    return "\n".join(lines)
+
+
+def load_env_secrets():
+    env = {}
+    with open(HERMES_ENV) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, _, v = line.partition("=")
+                env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+
+def load_settings():
+    with open(SETTINGS_PATH) as f:
+        return yaml.safe_load(f)
+
+
+def load_state():
+    try:
+        with open(STATE_PATH) as f:
+            return json.load(f)
+    except Exception:
+        return {"last_ts": time.time() - 600}
+
+
+def save_state(st):
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE_PATH)
+
+
+def http_json(url):
+    with urllib.request.urlopen(url, timeout=10) as r:
+        return json.loads(r.read())
+
+
+def in_quiet_hours(spec):
+    if not spec:
+        return False
+    m = re.match(r"(\d{2}:\d{2})-(\d{2}:\d{2})$", str(spec))
+    if not m:
+        return False
+    now = time.strftime("%H:%M")
+    a, b = m.group(1), m.group(2)
+    return a <= now < b if a <= b else not (b <= now < a)
+
+
+def telegram_send(env, text, photo_bytes=None, video_bytes=None, silent=False):
+    token = env.get("HERMES_TELEGRAM_BOT_TOKEN") or env.get("TELEGRAM_BOT_TOKEN")
+    chat = env.get("TELEGRAM_HOME_CHANNEL")
+    if not token or not chat:
+        return None, "telegram non configuré"
+    base = f"https://api.telegram.org/bot{token}"
+    notify_fields = {"disable_notification": "true"} if silent else {}
+    media_bytes, method, field, ctype = None, None, None, None
+    if video_bytes:
+        media_bytes, method, field, ctype = video_bytes, "sendVideo", "video", "video/mp4"
+    elif photo_bytes:
+        media_bytes, method, field, ctype = photo_bytes, "sendPhoto", "photo", "image/jpeg"
+    if media_bytes:
+        # Telegram limite la caption à 1024 caractères : si le brief est plus
+        # long, on n'emet PAS de caption et on envoie le texte complet ensuite
+        caption = text if len(text) <= 1000 else None
+        boundary = "----hermesalert" + str(int(time.time()))
+        body = b""
+        if caption:
+            body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f"name=\"caption\"\r\n\r\n{caption}\r\n").encode()
+        for name, val in dict(notify_fields, chat_id=chat).items():
+            body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f"name=\"{name}\"\r\n\r\n{val}\r\n").encode()
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; "
+                 f"filename=\"event.{'mp4' if field == 'video' else 'jpg'}\"\r\n"
+                 f"Content-Type: {ctype}\r\n\r\n").encode()
+        body += media_bytes + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(
+            base + "/" + method, data=body, method="POST",
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            resp = json.loads(r.read())
+        if not resp.get("ok"):
+            return None, resp.get("description", "?")
+        msg_id = resp["result"].get("message_id")
+        # texte long : envoi complet en message(s) séparé(s) (limite 4096)
+        if caption is None:
+            for i in range(0, len(text), 3900):
+                data = json.dumps({"chat_id": chat, "text": text[i:i + 3900]}).encode()
+                req2 = urllib.request.Request(base + "/sendMessage", data=data,
+                                              method="POST",
+                                              headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req2, timeout=15) as r2:
+                    resp2 = json.loads(r2.read())
+                if not resp2.get("ok"):
+                    return msg_id, resp2.get("description", "?")
+        return msg_id, None
+    else:
+        data = dict(notify_fields, chat_id=chat, text=text)
+        req = urllib.request.Request(base + "/sendMessage",
+                                     data=json.dumps(data).encode(), method="POST",
+                                     headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        resp = json.loads(r.read())
+    if not resp.get("ok"):
+        return None, resp.get("description", "?")
+    return resp["result"].get("message_id"), None
+
+
+def ai_describe(env, snapshot_bytes, detail, plate, face, cam, plan, label=None):
+    if not snapshot_bytes:
+        return None
+    if detail == "concis":
+        return None  # pas de description IA en mode concis
+    max_words = 45 if detail == "detaille" else 20
+    # Mémoire : les derniers événements liés (Hindsight) pour un récit continu
+    ctx_mem = ""
+    memories = []
+    try:
+        from frigate_intel import hindsight_recall
+        sujet = face or plate or label or ""
+        memories = hindsight_recall(f"surveillance {cam} {sujet} événement", limit=3)
+        if memories:
+            ctx_mem = ("\nHistorique récent (ce qui a DÉJÀ été observé et signalé, "
+                       "ne pas le répéter) :\n" + "\n".join(
+                f"- {m['text'][:250]}" for m in memories))
+    except Exception:
+        pass
+    ctx = ""
+    if plate:
+        ctx += f" La plaque lue est {plate}."
+    if face:
+        ctx += f" Une personne nommée {face} est reconnue (visage)."
+    continuite = (
+        "\nIMPORTANT — continuité du récit : l'« Historique récent » ci-dessus résume ce qui "
+        "a déjà été vu et signalé sur cette propriété. Si le sujet actuel est le même "
+        "(même personne, même véhicule, même animal, même situation), tu NE RÉPÈTES PAS "
+        "les descriptions déjà données (pas de nouvelle fiche d'identité complète). "
+        "ACTION = une suite : commence par « La même personne... » / « Le même véhicule... » "
+        "et dis uniquement l'ÉVOLUTION : ce qui a changé depuis l'historique (position, "
+        "action, direction, rapprochement de la maison, objet porté, départ, arrivée). "
+        "DETAILS : identifie le sujet en une courte formule de rappel, puis décris "
+        "uniquement le nouveau ou le changé, plus les éléments nouveaux de la scène.\n"
+        if memories else
+        "\nIMPORTANT — continuité : si le sujet est manifestement déjà connu (personne "
+        "régulière, véhicule habituellement présent), dis-le (« la même personne », "
+        "« le véhicule habituel ») plutôt qu'une description d'identité complète.\n")
+    prompt = (
+        "Tu surveilles en direct une propriété privée pour son propriétaire. "
+        + (f"Plan des lieux :\n{plan}\n" if plan else "")
+        + ctx_mem + continuite
+        + (
+            "Réponds EXACTEMENT en deux sections séparées, dans cet ordre, avec ces marqueurs :\n"
+            "ACTION: (une seule phrase, max 25 mots, français) — QUI ou QUOI + ce qu'il fait "
+            "maintenant + où il va, et l'action requise s'il y en a une (livreur à la porte, "
+            "inconnu qui s'approche de la maison, véhicule inconnu qui entre...). Zéro description "
+            "physique détaillée ici, zéro préambule, zéro commentaire sur la météo ou l'image.\n"
+            "DETAILS: description EXHAUSTIVE en français : un paragraphe par sujet ou objet visible "
+            "(chaque personne, chaque véhicule, chaque animal, chaque objet notable), sans limite de longueur. "
+            "COMMENCE chaque paragraphe de sujet par « Sujet : <désignation courte> — âge estimé : <X-Y ans> ». "
+            "La désignation courte est un nom plausible et réutilisable : pour une personne "
+            "« Femme adulte », « Homme âgé », « Petite fille », « Adolescent », « Livreur » ; "
+            "pour un véhicule la marque/modèle si identifiable (« Golf », « Utilitaire blanc »), "
+            "sinon le type et la couleur (« 4x4 blanc », « Berline grise »). "
+            "Estime toujours la tranche d'âge apparent en années (personne) ou l'époque/genre du véhicule. "
+            "Pour CHAQUE sujet : ce qu'il est (pour une personne : sexe, âge apparent, taille, morphologie, "
+            "tenue complète avec couleurs et tissus, coiffure, accessoires, ce qu'il porte dans les mains ; "
+            "pour un véhicule : marque et modèle si identifiables, couleur précise, type, état, salissures, "
+            "plaque si visible ; pour un animal : espèce, robe/taille) ; "
+            "sa position exacte dans l'image et par rapport aux repères du plan des lieux ; "
+            "son action ou état précis (mouvement, direction, posture) ; "
+            "et tout détail notable (comportement suspect, angle de vue, lumière). "
+            "Termine par une phrase globale sur la scène (météo, absence/présence de mouvement)."
+            if detail == "detaille"
+            else "ACTION: une seule phrase en français, "
+            f"max {max_words} mots, style factuel et direct, sans préambule : "
+            "QUI ou QUOI (avec apparence notable : vêtements, couleurs, type, marque du véhicule), "
+            "QU'IL FAIT (action en cours), et OÙ ÇA VA ou d'où ça vient si visible "
+            "(portail, porte d'entrée, carport, atelier, poulailler, cour). "
+            "Si c'est manifestement un livreur / un visiteur / un passant, dis-le."
+        ) + ctx
+    )
+    b64 = base64.b64encode(snapshot_bytes).decode()
+    content = [
+        {"type": "text", "text": prompt},
+        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+    ]
+    # Bonsai en priorité (100 % local, images privées), OpenRouter en secours
+    backends = [
+        ("http://127.0.0.1:8080/v1/chat/completions",
+         env.get("HERMES_PROVIDER_BONSAI_7DD7122A_API_KEY", ""),
+         "bonsai-2.5-27b-uncensored-super", 3000),
+        ("https://openrouter.ai/api/v1/chat/completions",
+         env.get("OPENROUTER_API_KEY", ""),
+         "google/gemini-2.5-flash-lite", 300 if detail == "detaille" else 120),
+    ]
+    last_err = None
+    for url, key, model, max_toks in backends:
+        if not key:
+            continue
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": max_toks,
+        }
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode(), method="POST",
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                resp = json.loads(r.read())
+            text = resp["choices"][0]["message"]["content"].strip()
+            if text:
+                return text
+        except Exception as e:
+            last_err = e
+            print(f"[alerts] IA {model} indisponible: {str(e)[:80]}", file=sys.stderr)
+    if last_err:
+        return None
+
+
+def fetch_snapshot(cam, event_id):
+    # Frigate 0.18 : snapshot d'événement = /api/events/{id}/snapshot.jpg
+    # (l'ancienne URL /api/{cam}/{id}/snapshot.jpg matche /{camera}/{label}/
+    #  et renvoie un placeholder noir)
+    url = f"{FRIGATE_API}/api/events/{event_id}/snapshot.jpg"
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            data = r.read()
+        # garde-fou : image quasi noire = placeholder
+        if len(data) == 15027:  # taille exacte du placeholder noir observée
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def fetch_clip(cam, event_id):
+    """Clip vidéo de l'événement (nécessite le record). None si indisponible."""
+    # 0.18 : la route est /api/events/{id}/clip.mp4 ; /api/{cam}/{ts1}/{ts2}/clip.mp4
+    # est une autre route (plage horaire) qui renvoie "Event not found"
+    url = f"{FRIGATE_API}/api/events/{event_id}/clip.mp4"
+    try:
+        with urllib.request.urlopen(url, timeout=20) as r:
+            data = r.read()
+        # un clip mp4 valide commence par 4 octets de taille puis 'ftyp'
+        return data if len(data) > 2000 and data[4:8] == b"ftyp" else None
+    except Exception:
+        return None
+
+
+def wait_plate_or_face(cam, event_id, want_plate, want_face, tries=6):
+    """LPR/face arrivent quelques secondes après l'événement — on attend un peu."""
+    ev = None
+    for _ in range(tries):
+        try:
+            ev = http_json(f"{FRIGATE_API}/api/events/{event_id}")
+        except Exception:
+            ev = ev or {}
+        data = ev.get("data") or {}
+        sl = ev.get("sub_label") or data.get("sub_label")
+        subs = sl if isinstance(sl, list) else ([sl] if isinstance(sl, str) else [])
+        plate_seen = any(re.match(r"^[A-Z0-9]{2}[- ]?\d{3}[ -]?[A-Z0-9]{2}$", str(s))
+                         for s in subs)
+        face_seen = any(isinstance(s, str) and not plate_seen for s in subs) and label_is_person(data)
+        if (not want_plate or plate_seen) and (not want_face or face_seen):
+            break
+        time.sleep(2.5)
+    return ev or {}
+
+
+def label_is_person(data):
+    return (data.get("label") == "person") if isinstance(data, dict) else False
+
+
+
+def build_brief(ev, settings, env, lieux, prefix="", state=None):
+    cam = ev["camera"]
+    cams = (lieux.get("cameras") or {}).get(cam) or {}
+    nom = cams.get("nom") or OBJ_FR.get(cam, cam)
+    label = ev.get("label", "?")
+    emoji = OBJ_EMOJI.get(label, "📹")
+    quoi = OBJ_FR.get(label, label)
+    score = ev.get("data", {}).get("score", 0)
+    if score < settings.get("score_min", 0.65):
+        return None
+    detail = settings.get("detail", "normal")
+
+    face, plate = None, None
+    if settings.get("visage", True) or settings.get("plaque", True):
+        ev = wait_plate_or_face(
+            cam, ev["id"],
+            settings.get("plaque", True) and label == "car",
+            settings.get("visage", True) and label == "person")
+        sl = ev.get("sub_label")
+        subs = sl if isinstance(sl, list) else ([sl] if isinstance(sl, str) else [])
+        for s in subs:
+            if re.match(r"^[A-Z0-9]{2}[- ]?\d{3}[ -]?[A-Z0-9]{2}$", str(s)):
+                plate = s
+            elif label == "person":
+                face = s
+    if label == "car" and settings.get("plaque", True) and not plate:
+        data = ev.get("data", {})
+        rp = data.get("recognized_plate") or data.get("plates") or []
+        if isinstance(rp, list) and rp:
+            plate = (rp[0].get("label") if isinstance(rp[0], dict) else rp[0])
+
+    # ── Situations : une personne/véhicule qui passe de cam en cam = UN message ──
+    now = ev.get("start_time", time.time())
+    if face:
+        cle, fenetre = f"face:{face}", 300          # même visage → 5 min
+    elif plate:
+        cle, fenetre = f"plate:{plate}", 900        # même plaque → 15 min
+    else:
+        cle = f"label:{label}"
+        fenetre = {"person": 300, "car": 900, "cat": 300, "dog": 300}.get(label, 180)
+    situations = (state or {}).setdefault("situations", {})
+    for k in [k for k, s in situations.items() if now - s["t_last"] > 1800]:
+        del situations[k]
+    prec = situations.get(cle)
+    continuation = bool(prec and now - prec["t_last"] <= fenetre)
+    if continuation:
+        prec["n"] += 1
+        prec["t_last"] = now
+        if cam not in prec["cams"]:
+            prec["cams"].append(cam)
+        n, cams_vue = prec["n"], prec["cams"]
+        premiere = situations[cle].get("debut")
+        duree = time.strftime("%Hh%M", time.localtime(prec["t_last"]))
+        qui = face or plate or OBJ_FR.get(label, label)
+        brief = (f"↳ {emoji} Même {OBJ_FR.get(label, 'sujet')} : {qui} — {nom} "
+                 f"à {duree} ({n}ᵉ vue : {', '.join(cams_vue[-3:])})")
+        fiche = (f"Surveillance {nom} le {time.strftime('%d/%m/%Y à %Hh%M', time.localtime(now))} "
+                 f"— suite de situation {cle} (vue n°{n}, caméras {', '.join(cams_vue)}). "
+                 f"Objet {quoi} à {int(score*100)} %. Pas de nouvelle description : "
+                 f"même sujet déjà décrit à {premiere}.")
+        meta = {"nouveaute": None, "face": face, "plate": plate, "cam": cam,
+                "label": label, "score": score, "start_time": now,
+                "continuation": True, "cle": cle}
+        return brief, None, fiche, meta
+    situations[cle] = {"n": 1, "t_last": now, "cams": [cam],
+                       "debut": time.strftime("%Hh%M", time.localtime(now))}
+
+    photo = fetch_snapshot(cam, ev["id"]) if settings.get("photo", True) else None
+    desc = None
+    if settings.get("description_ia", True) and photo:
+        desc = ai_describe(env, photo, detail, plate, face, cam,
+                           plan_texte(lieux, cam), label=label)
+
+    # Détection de nouveauté : véhicule jamais vu → 🆕 + apprentissage auto
+    nouveaute = None
+    if desc and label == "car":
+        try:
+            from frigate_intel import classify_known, learn_object
+            est_nouveau, info = classify_known(desc, "vehicules")
+            if est_nouveau is True:
+                nouveaute = info
+                learn_object(info, "vehicules")
+            elif est_nouveau is None:
+                nouveaute = None
+        except Exception as e:
+            print(f"[alerts] nouveauté KO: {str(e)[:60]}", file=sys.stderr)
+
+    # Historique du sujet : « déjà vu le ... » depuis Hindsight
+    historique = None
+    try:
+        from frigate_intel import hindsight_recall
+        if plate:
+            q_hist = f"surveillance plaque {plate} véhicule"
+        elif face:
+            q_hist = f"surveillance présence visage {face}"
+        else:
+            q_hist = f"surveillance {OBJ_FR.get(label, label)} {nom} {(desc or '')[:100]}"
+        occ = []
+        for m in (hindsight_recall(q_hist, limit=6) or []):
+            t = m.get("text", "") if isinstance(m, dict) else str(m)
+            nom_m = (re.search(r"caméra «\s*([^»]+?)\s*»", t)
+                     or re.search(r"Surveillance ([\wéèàê -]{2,25}?) le ", t))
+            for d, hh, mm in re.findall(r"le (\d{2}/\d{2}/\d{4}) à (\d{1,2})\s*h\s*(\d{2})", t):
+                h = f"{int(hh):02d}h{mm}"
+                if (d, h) != (time.strftime("%d/%m/%Y", time.localtime(now)),
+                              time.strftime("%Hh%M", time.localtime(now))):
+                    occ.append((d, h, nom_m.group(1).strip() if nom_m else "?"))
+        if occ:
+            occ = sorted(set(occ), key=lambda x: (x[0][6:], x[0][3:5], x[0][:2]))[-3:]
+            historique = "📚 Déjà vu : " + ", ".join(
+                f"{d} à {h} ({n})" for d, h, n in occ)
+    except Exception as e:
+        print(f"[alerts] historique KO: {str(e)[:60]}", file=sys.stderr)
+
+    # Brief : section ACTION ( courte, orientée action ) ; DETAILS → fiche Hindsight
+    action, details = desc, None
+    if desc and re.search(r"^\s*ACTION\s*:", desc, re.M | re.I):
+        m_act = re.search(r"ACTION\s*:\s*(.+?)(?=\n\s*DETAILS\s*:|\Z)", desc,
+                          re.M | re.I | re.S)
+        m_det = re.search(r"DETAILS\s*:\s*([\s\S]+)\Z", desc, re.M | re.I)
+        if m_act:
+            action = " ".join(m_act.group(1).split())
+        if m_det:
+            details = m_det.group(1).strip()
+    if action:
+        body = action[0].upper() + action[1:]
+    else:
+        body = f"{quoi} ({int(score*100)} %)"
+    if nouveaute:
+        body = "🆕 Véhicule jamais vu — " + body
+    if face:
+        body += f" — Visage reconnu : {face}"
+    if plate:
+        body += f" ; plaque : {plate}"
+    brief = f"{emoji} {nom} — {body}"
+    if historique:
+        brief += f"\n{historique}"
+    # Profil statistique (ré-identification par similarité visuelle + attributs)
+    ligne_profil = None
+    try:
+        import importlib.util as _ilu
+        _spec = _ilu.spec_from_file_location(
+            "frigate_profils", f"{HOME}/frigate/frigate_profils.py")
+        _fp = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_fp)
+        ligne_profil, _ = _fp.maj(
+            ev.get("id"), label, cam, desc or "", plate, face,
+            api_key=env.get("FRIGATE_API_KEY"))
+    except Exception as e:
+        print(f"[alerts] profils KO: {str(e)[:60]}", file=sys.stderr)
+    if ligne_profil:
+        brief += f"\n{ligne_profil}"
+    if prefix:
+        brief = prefix + brief
+    # Fiche Hindsight : en-tête structuré + description exhaustive par sujet/objet
+    heure = time.strftime("%d/%m/%Y à %Hh%M", time.localtime(ev.get("start_time", time.time())))
+    fiche = (
+        f"Surveillance {nom} le {heure} — objet détecté : {quoi}, "
+        f"confiance {int(score*100)} %, caméra {cam}."
+    )
+    if plate:
+        fiche += f" Plaque lue : {plate}."
+    if face:
+        fiche += f" Visage reconnu : {face}."
+    if historique:
+        fiche += f" {historique}."
+    if ligne_profil:
+        fiche += f" {ligne_profil}."
+    if nouveaute:
+        fiche += " Véhicule JAMAIS VU sur la propriété (première apparition)."
+    fiche += f"\n{details or desc}" if (details or desc) else "\nPas de description IA disponible."
+
+    # Présence famille : visage reconnu → mémoire + journal de présence (silencieux)
+    if face:
+        try:
+            heure_p = time.strftime("%d/%m/%Y à %Hh%M",
+                                    time.localtime(ev.get("start_time", time.time())))
+            env2 = env
+            hindsight_store(env2, f"Présence reconnue : {face} à {nom} le {heure_p} "
+                            f"(caméra {cam}).", cam, "presence", score)
+            pj = os.path.join(HOME, "frigate", "presence.json")
+            try:
+                pres = json.load(open(pj))
+            except Exception:
+                pres = []
+            pres.append({"who": face, "when": ev.get("start_time", time.time()),
+                         "cam": cam, "nom": nom})
+            json.dump(pres[-500:], open(pj, "w"))
+        except Exception as e:
+            print(f"[alerts] présence KO: {str(e)[:60]}", file=sys.stderr)
+
+    meta = {"nouveaute": nouveaute, "face": face, "plate": plate, "cam": cam,
+            "label": label, "score": score, "start_time": ev.get("start_time", 0)}
+    return brief, photo, fiche, meta
+
+
+def hindsight_store(env, brief, cam, label, score):
+    url = env.get("HINDSIGHT_API_URL", "").strip()
+    key = env.get("HINDSIGHT_API_KEY", "").strip()
+    if not url or not key:
+        return None
+    body = {
+        "items": [{
+            "content": brief.replace("\n", " "),
+            "context": "surveillance caméras",
+            "tags": ["surveillance", cam, label, time.strftime("%Y-%m-%d")],
+        }],
+        "async": True,
+    }
+    req = urllib.request.Request(
+        f"{url}/v1/default/banks/Hermes/memories", data=json.dumps(body).encode(),
+        method="POST", headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read()).get("operation_id")
+    except Exception as e:
+        print(f"[alerts] hindsight indisponible: {str(e)[:80]}", file=sys.stderr)
+        return None
+
+
+def process_once():
+    settings = load_settings()
+    env = load_env_secrets()
+    state = load_state()
+    cams = settings.get("cameras", "all")
+    cam_q = "" if cams in (None, "all", ["all"]) else "&camera=" + ",".join(cams)
+    events = http_json(f"{FRIGATE_API}/api/events?after={state['last_ts']}{cam_q}&limit=25")
+    events.sort(key=lambda e: e.get("start_time", 0))
+    last_sent = state.get("last_sent", {})
+    for ev in events:
+        ts = ev.get("start_time", 0)
+        state["last_ts"] = max(state["last_ts"], ts)
+        if not ev.get("end_time"):
+            continue  # événement en cours, on attend la fin
+        if ev.get("has_snapshot") is False:
+            continue
+        label = ev.get("label")
+        objets = settings.get("objets") or []
+        if label not in objets and objets not in ("all", ["all"], None):
+            continue
+        cam = ev["camera"]
+        if in_quiet_hours(settings.get("heures_calme")):
+            continue
+        # Garde du poulailler : la nuit, alertes prédateur avec pause courte + préfixe
+        prefix, pause = "", settings.get("temps_pause", 60)
+        pou = settings.get("poulailler") or {}
+        if (pou.get("enabled") and cam == pou.get("camera")
+                and label in (pou.get("objets") or [])
+                and in_quiet_hours(pou.get("heures"))):
+            prefix = pou.get("message", "⚠️ Activité nocturne au poulailler") + "\n"
+            pause = pou.get("temps_pause", 20)
+        now = time.time()
+        if now - last_sent.get(cam, 0) < pause:
+            # Digest anti-spam : on met en attente pendant la pause
+            state.setdefault("pending", {}).setdefault(cam, []).append(
+                {"label": label, "score": round(ev.get("data", {}).get("score", 0), 2),
+                 "h": time.strftime("%H:%M", time.localtime(ts))})
+            continue
+        # Flush du digest si ≥ 2 événements regroupés pendant la pause
+        pending = state.get("pending", {}).pop(cam, [])
+        if len(pending) >= 2:
+            from collections import Counter
+            from frigate_alerts_helpers import cam_names
+            noms = cam_names()
+            counts = Counter(p["label"] for p in pending)
+            detail = ", ".join(f"{v}× {OBJ_FR.get(k, k)}" for k, v in counts.items())
+            lignes = "\n".join(f"  {p['h']} — {p['label']} ({int(p['score']*100)} %)"
+                               for p in pending[-8:])
+            dig = (f"⚡ Digest {noms.get(cam, cam)} — {len(pending)} événements en pause "
+                   f"regroupés ({detail}) :\n{lignes}")
+            m2, e2 = telegram_send(env, dig, silent=True)
+            if not e2:
+                hindsight_store(env, dig, cam, "digest", 0)
+                with open(os.path.join(HOME, "frigate", "alerts.log"), "a") as lf:
+                    lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{cam}] {dig}\n")
+        built = build_brief(ev, settings, env, load_lieux(), prefix=prefix, state=state)
+        if not built:
+            continue
+        brief, photo, fiche, meta = built
+
+        # Continuation : même sujet déjà décrit → une ligne silencieuse, pas de média
+        if meta.get("continuation"):
+            msg_id, err = telegram_send(env, brief, silent=True)
+            if not err:
+                hindsight_store(env, fiche, cam, f"{label}_suite", meta["score"])
+                with open(os.path.join(HOME, "frigate", "alerts.log"), "a") as lf:
+                    lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{cam}] {brief}\n")
+                last_sent[cam] = now
+            continue
+
+        # Filtre anti-bruit nocturne : insectes / araignées sur la lentille (faux positifs IR)
+        if label in ("person", "car"):
+            t = brief.lower()
+            faux = any(k in t for k in ("insecte", "araignée", "araignee", "poussiè",
+                                        "goutte", "moiteur", "toile d"))
+            personne_absente = any(k in t for k in ("aucune personne", "aucun véhicule",
+                                                    "aucun vehicule", "pas de personne"))
+            if faux and personne_absente:
+                print("[alerts] filtré: artefact lentille (insecte/poussière)")
+                last_sent[cam] = now
+                continue
+
+        # Niveaux : SONORE seulement pour ce qui compte, sinon silencieux
+        nv = settings.get("niveaux") or {}
+        sonore = (
+            (nv.get("sonore_labels") and label in nv["sonore_labels"]
+             and meta["score"] >= nv.get("sonore_score", 0.7))
+            or (nv.get("sonore_heures") and in_quiet_hours(nv.get("sonore_heures")))
+            or (nv.get("sonore_nouveaute") and meta["nouveaute"])
+            or (prefix != "")  # poulailler nocturne
+        )
+        # un visage reconnu = membre de la famille → jamais de sonnerie
+        if meta["face"]:
+            sonore = False
+
+        clip = (fetch_clip(cam, ev["id"])
+                if settings.get("clip") and ev.get("has_clip") else None)
+        msg_id, err = telegram_send(env, brief, None if clip else photo,
+                                    video_bytes=clip, silent=not sonore)
+        if err:
+            print(f"[alerts] erreur envoi: {err}", file=sys.stderr)
+        else:
+            op = hindsight_store(env, fiche, ev["camera"], ev["label"], ev["data"]["score"])
+            last_sent[cam] = now
+            # Dossier de preuves : nuit + (inconnu ou personne) → copie horodatée
+            if in_quiet_hours(nv.get("heures_preuve", "21:30-07:30")) and (
+                    meta["nouveaute"] or (label == "person" and not meta["face"])):
+                try:
+                    d = os.path.join(HOME, "frigate", "preuves",
+                                     time.strftime("%Y-%m-%d"))
+                    os.makedirs(d, exist_ok=True)
+                    base_f = time.strftime("%H%M%S", time.localtime(meta["start_time"]))
+                    if clip:
+                        open(os.path.join(d, f"{base_f}_{cam}_{label}.mp4"), "wb").write(clip)
+                    elif photo:
+                        open(os.path.join(d, f"{base_f}_{cam}_{label}.jpg"), "wb").write(photo)
+                    open(os.path.join(d, f"{base_f}_{cam}_{label}.txt"), "w").write(fiche)
+                except Exception as e:
+                    print(f"[alerts] preuve KO: {str(e)[:60]}", file=sys.stderr)
+            print(f"[alerts] envoyé: {brief.splitlines()[0][:90]}")
+            with open(os.path.join(HOME, "frigate", "alerts.log"), "a") as lf:
+                lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{cam}] {brief}\n")
+        state["last_sent"] = last_sent
+        save_state(state)
+    else:
+        save_state(state)
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--test":
+        # mode test : re-traite un événement réel (--test <id>) ou le dernier disponible
+        settings = load_settings()
+        env = load_env_secrets()
+        if len(sys.argv) > 2:
+            events = [http_json(f"{FRIGATE_API}/api/events/{sys.argv[2]}")]
+        else:
+            events = http_json(f"{FRIGATE_API}/api/events?limit=1")
+        settings = dict(settings, score_min=0)  # en test, on force le passage
+        if not events:
+            print("aucun événement disponible")
+            return
+        built = build_brief(events[0], settings, env, load_lieux())
+        if not built:
+            print("événement filtré (score/objets)")
+            return
+        brief, photo, fiche, meta = built
+        test_ev = events[0]
+        clip = (fetch_clip(test_ev["camera"], test_ev["id"])
+                if settings.get("clip") and test_ev.get("has_clip") else None)
+        msg_id, err = telegram_send(env, "[TEST] " + brief,
+                                    None if clip else photo, video_bytes=clip)
+        print("message_id:", msg_id, "erreur:", err, "| hindsight:",
+              hindsight_store(env, fiche, test_ev["camera"], test_ev["label"], test_ev["data"]["score"]))
+        if not err:
+            with open(os.path.join(HOME, "frigate", "alerts.log"), "a") as lf:
+                lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [test] {brief}\n")
+        return
+    print("[alerts] watcher démarré")
+    while True:
+        try:
+            process_once()
+        except Exception as e:
+            print(f"[alerts] {str(e)[:120]}", file=sys.stderr)
+            time.sleep(10)
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,19 @@
+# Secrets — jamais en clair dans le dépôt
+.env
+*.log
+# État / données dérivées
+alerts_state.json
+presence.json
+profils.json
+profils.log
+preuves/
+media/
+timelapse/
+__pycache__/
+*.pyc
+# Données Frigate (volumes, DB, modèles, secrets root)
+config/*
+!config/config.yml
+!config/go2rtc_homekit.yml
+# Cache local
+transcriptions.log

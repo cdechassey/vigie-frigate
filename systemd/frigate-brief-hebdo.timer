@@ -1,0 +1,9 @@
+[Unit]
+Description=Heatmap hebdo dimanche 20h
+
+[Timer]
+OnCalendar=Sun *-*-* 20:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

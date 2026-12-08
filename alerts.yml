@@ -1,0 +1,37 @@
+# Réglages des alertes caméras (appliqués à chaud, sans redémarrage)
+# Niveau de détail des briefs : concis | normal | detaille
+detail: detaille
+
+# Caméras surveillées : all ou liste ex. [cam_104, cam_150, cam_106, cam_147]
+cameras: all
+
+# Types d'objets qui déclenchent une alerte : all ou liste ex. [person, car]
+objets: all
+
+# Score de détection minimum (0-1)
+score_min: 0.65
+
+# Enrichissements
+plaque: true          # lecture de plaque (LPR) sur les véhicules
+visage: true          # nom si visage reconnu
+description_ia: true  # description par IA vision (1 phrase)
+photo: true           # joindre la vignette de l'événement
+
+# Rythme
+temps_pause: 60       # secondes minimum entre 2 alertes de la même caméra
+heures_calme: null    # ex. "23:00-07:00" : aucune alerte pendant cette plage
+# ---- v2 ----
+clip: true
+poulailler:
+  enabled: true
+  camera: cam_147
+  heures: ["21:30-07:30"]
+  objets: [cat, dog, person]
+  message: "⚠️ Activité nocturne au poulailler (prédateur possible)"
+  temps_pause: 20
+niveaux:
+  sonore_labels: [person]
+  sonore_score: 0.7
+  sonore_nouveaute: true
+  sonore_heures: ["21:30-07:30"]
+  heures_preuve: "21:30-07:30"

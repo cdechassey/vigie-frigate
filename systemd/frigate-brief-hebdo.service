@@ -1,0 +1,8 @@
+[Unit]
+Description=Heatmap hebdo des caméras
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/cyril/frigate
+ExecStart=/usr/bin/python3 /home/cyril/frigate/frigate-briefs.py --hebdo
+TimeoutStartSec=300
