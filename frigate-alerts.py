@@ -337,7 +337,27 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
     emoji = OBJ_EMOJI.get(label, "📹")
     quoi = OBJ_FR.get(label, label)
     score = ev.get("data", {}).get("score", 0)
-    if score < settings.get("score_min", 0.65):
+    # Seuil nocturne abaissé : une personne à 0,52 la nuit ne doit pas disparaître
+    seuil = settings.get("score_min", 0.65)
+    if in_quiet_hours(str(settings.get("nuit_bas", "21:30-07:30"))):
+        seuil = min(seuil, settings.get("score_min_nuit", 0.50))
+    if score < seuil:
+        # Traçabilité + digest : les sous-seuil sont regroupés (⚡ silencieux)
+        # au lieu de disparaître — plus une fiche 📉 dans Hindsight.
+        try:
+            hindsight_store(
+                env, f"📉 {OBJ_FR.get(label, label)} détecté sous le seuil "
+                f"({int(score*100)} % < {int(seuil*100)} %) — regroupé au digest.",
+                cam, label, score)
+        except Exception:
+            pass
+        if state is not None:
+            state.setdefault("pending", {}).setdefault(cam, []).append(
+                {"label": label, "score": round(score, 2),
+                 "h": time.strftime("%H:%M", time.localtime(ev.get("start_time", time.time()))),
+                 "t": time.time()})
+        print(f"[alerts] skip score {label} {int(score*100)}% < {int(seuil*100)}% ({cam}) → digest",
+              file=sys.stderr)
         return None
     detail = settings.get("detail", "normal")
 
@@ -558,6 +578,25 @@ def process_once():
     events = http_json(f"{FRIGATE_API}/api/events?after={state['last_ts']}{cam_q}&limit=25")
     events.sort(key=lambda e: e.get("start_time", 0))
     last_sent = state.get("last_sent", {})
+    # Flush des digests anciens : un événement en attente > 15 min sort même seul
+    from collections import Counter
+    from frigate_alerts_helpers import cam_names
+    now_tick = time.time()
+    _noms = cam_names()
+    pnd = state.setdefault("pending", {})
+    for _cam in [c for c, ps in pnd.items()
+                 if ps and now_tick - ps[0].get("t", 0) > 900]:
+        _old = pnd.pop(_cam, [])
+        _counts = Counter(p["label"] for p in _old)
+        _detail = ", ".join(f"{v}× {OBJ_FR.get(k, k)}" for k, v in _counts.items())
+        _lignes = "\n".join(f"  {p['h']} — {p['label']} ({int(p['score']*100)} %)"
+                            for p in _old[-8:])
+        dig = (f"⚡ Digest {_noms.get(_cam, _cam)} — {_old[0]['h']}→"
+               f"{_old[-1]['h']} : {len(_old)} événements en pause ({_detail}) :\n"
+               f"{_lignes}")
+        _m3, _e3 = telegram_send(env, dig, silent=True)
+        if not _e3:
+            last_sent[_cam] = now_tick
     for ev in events:
         ts = ev.get("start_time", 0)
         state["last_ts"] = max(state["last_ts"], ts)
@@ -585,7 +624,7 @@ def process_once():
             # Digest anti-spam : on met en attente pendant la pause
             state.setdefault("pending", {}).setdefault(cam, []).append(
                 {"label": label, "score": round(ev.get("data", {}).get("score", 0), 2),
-                 "h": time.strftime("%H:%M", time.localtime(ts))})
+                 "h": time.strftime("%H:%M", time.localtime(ts)), "t": time.time()})
             continue
         # Flush du digest si ≥ 2 événements regroupés pendant la pause
         pending = state.get("pending", {}).pop(cam, [])
