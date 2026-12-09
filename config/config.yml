@@ -92,7 +92,6 @@ cameras:
       enhancement: 1
     snapshots:
       enabled: true
-    type: lpr
   cam_150:
     ffmpeg:
       output_args:
@@ -193,10 +192,9 @@ cameras:
     objects:
       track: [person, car, cat, dog]
     lpr:
-      enabled: true
+      enabled: false   # OSD 'poulailler' non désactivable sur ce canal → faux LPR ; cam_104_zoom prend le relais
       enhancement: 1
     snapshots:
       enabled: true
 
-    type: lpr
 version: 0.18-0

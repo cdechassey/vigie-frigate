@@ -328,6 +328,78 @@ def label_is_person(data):
     return (data.get("label") == "person") if isinstance(data, dict) else False
 
 
+# ── Piste d'audit : chaque event Frigate doit avoir une trace de son sort ──
+AUDIT_PATH = os.path.join(HOME, "frigate", "audit_trail.jsonl")
+UNSENT_PATH = os.path.join(HOME, "frigate", "unsent.jsonl")
+
+
+def audit_trail(ev, action):
+    """Trace {id, action} pour l'auditeur indépendant (frigate-watchdog.timer)."""
+    try:
+        with open(AUDIT_PATH, "a") as f:
+            f.write(json.dumps({
+                "id": ev.get("id"), "cam": ev.get("camera"),
+                "label": ev.get("label"),
+                "score": round((ev.get("data") or {}).get("score", 0), 2),
+                "action": action, "t": time.time(),
+                "start": ev.get("start_time")}) + "\n")
+    except Exception as e:
+        # jamais silencieux : la piste d'audit est critique
+        print(f"[alerts] audit_trail KO: {e}", file=sys.stderr)
+
+
+def queue_unsent(env, text, photo_bytes=None):
+    """File persistante des envois Telegram échoués — rejetée à chaque tick."""
+    try:
+        p = None
+        if photo_bytes:
+            p = os.path.join(HOME, "frigate", "preuves", "unsent")
+            os.makedirs(p, exist_ok=True)
+            p = os.path.join(p, f"{int(time.time())}.jpg")
+            with open(p, "wb") as f:
+                f.write(photo_bytes)
+        with open(UNSENT_PATH, "a") as f:
+            f.write(json.dumps({"text": text, "photo": p, "t": time.time()}) + "\n")
+    except Exception:
+        pass
+
+
+def flush_unsent(env, max_n=10):
+    """Retente les envois échoués ; garde ceux qui échouent encore."""
+    if not os.path.exists(UNSENT_PATH):
+        return
+    lignes = [l for l in open(UNSENT_PATH) if l.strip()]
+    if not lignes:
+        return
+    restant, envoyes = [], 0
+    for l in lignes:
+        if envoyes >= max_n:          # quota atteint : on garde le reste tel quel
+            restant.append(l)
+            continue
+        try:
+            e = json.loads(l)
+        except Exception:
+            continue                  # ligne corrompue : jetée
+        photo = None
+        if e.get("photo") and os.path.exists(e["photo"]):
+            try:
+                photo = open(e["photo"], "rb").read()
+            except Exception:
+                photo = None
+        _, err = telegram_send(env, "⏳ (retard) " + e["text"], photo)
+        if err:
+            restant.append(l)
+        else:
+            envoyes += 1
+            if e.get("photo"):
+                try:
+                    os.remove(e["photo"])
+                except Exception:
+                    pass
+    with open(UNSENT_PATH, "w") as f:
+        f.writelines(restant)
+
+
 
 def build_brief(ev, settings, env, lieux, prefix="", state=None):
     cam = ev["camera"]
@@ -337,13 +409,48 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
     emoji = OBJ_EMOJI.get(label, "📹")
     quoi = OBJ_FR.get(label, label)
     score = ev.get("data", {}).get("score", 0)
+    # ── Plaque LPR : jamais d'alerte brute « license_plate (90 %) » ──
+    # Une lecture au format plaque française → notification « 🔖 Plaque lue ».
+    # Tout le reste (OSD horodaté, herbe, bruit IR) → ignoré en silence.
+    if label == "license_plate":
+        rp = str((ev.get("data") or {}).get("recognized_license_plate") or "").strip()
+        valide = (re.match(r"^[A-Z]{2}-\d{3}-[A-Z]{2}$", rp)
+                  or re.match(r"^\d{3}\s?[A-Z]{3}\s?\d{2,3}$", rp))
+        if not valide:
+            audit_trail(ev, "ignore_lpr")
+            return None
+        state = state or {}
+        vues = state.setdefault("plates_recentes", {})
+        if time.time() - vues.get(rp, 0) < 900:   # même plaque → silence 15 min
+            return None
+        vues[rp] = time.time()
+        brief = f"🔖 Plaque {rp} lue ({nom}, {int(score*100)} %)"
+        fiche = (f"LPR {nom} : plaque {rp} reconnue à {int(score*100)} % le "
+                 f"{time.strftime('%d/%m/%Y à %Hh%M', time.localtime(ev.get('start_time', time.time())))}.")
+        return brief, None, fiche, {"plate": rp, "cam": cam, "label": label,
+                                    "score": score, "start_time": ev.get("start_time")}
     # Seuil nocturne abaissé : une personne à 0,52 la nuit ne doit pas disparaître
     seuil = settings.get("score_min", 0.65)
     if in_quiet_hours(str(settings.get("nuit_bas", "21:30-07:30"))):
         seuil = min(seuil, settings.get("score_min_nuit", 0.50))
     if score < seuil:
-        # Traçabilité + digest : les sous-seuil sont regroupés (⚡ silencieux)
+        # ⚡ FIX « événements ratés » : person/car ne sont JAMAIS silencieux.
+        # Sous le seuil → alerte légère immédiate (une ligne, sans photo/IA).
+        # Le digest silencieux reste pour les labels mineurs (cat, dog...).
+        if label in ("person", "car"):
+            qui = OBJ_FR.get(label, label)
+            t0 = ev.get("start_time", time.time())
+            brief = (f"⚡ {emoji} {nom} — {qui} détecté ({int(score*100)} %) "
+                     f"à {time.strftime('%H:%M', time.localtime(t0))}")
+            fiche = (f"Surveillance {nom} le {time.strftime('%d/%m/%Y à %Hh%M', time.localtime(t0))} "
+                     f"— {qui} sous le seuil ({int(score*100)} % < {int(seuil*100)} %), "
+                     f"alerte légère envoyée sans analyse IA.")
+            meta = {"legere": True, "score": score, "label": label, "cam": cam,
+                    "start_time": t0, "face": None, "plate": None, "nouveaute": None}
+            return brief, None, fiche, meta
+        # Traçabilité + digest : les sous-seuil mineurs sont regroupés (⚡ silencieux)
         # au lieu de disparaître — plus une fiche 📉 dans Hindsight.
+        audit_trail(ev, "digest_mineur")
         try:
             hindsight_store(
                 env, f"📉 {OBJ_FR.get(label, label)} détecté sous le seuil "
@@ -573,9 +680,10 @@ def process_once():
     settings = load_settings()
     env = load_env_secrets()
     state = load_state()
+    flush_unsent(env)   # re-tente les envois Telegram échoués précédemment
     cams = settings.get("cameras", "all")
     cam_q = "" if cams in (None, "all", ["all"]) else "&camera=" + ",".join(cams)
-    events = http_json(f"{FRIGATE_API}/api/events?after={state['last_ts']}{cam_q}&limit=25")
+    events = http_json(f"{FRIGATE_API}/api/events?after={state['last_ts']}{cam_q}&limit=50")
     events.sort(key=lambda e: e.get("start_time", 0))
     last_sent = state.get("last_sent", {})
     # Flush des digests anciens : un événement en attente > 15 min sort même seul
@@ -599,17 +707,48 @@ def process_once():
             last_sent[_cam] = now_tick
     for ev in events:
         ts = ev.get("start_time", 0)
-        state["last_ts"] = max(state["last_ts"], ts)
+        # ⚠️ FIX RACE : un event « en cours » ne doit PAS avancer le curseur.
+        # Avant : last_ts avançait puis on skippait → l'event n'était JAMAIS
+        # retraité (after=last_ts l'excluait) → pertes silencieuses d'events.
         if not ev.get("end_time"):
-            continue  # événement en cours, on attend la fin
+            continue  # en cours : on le retraitera quand il sera terminé
+        state["last_ts"] = max(state["last_ts"], ts)
         if ev.get("has_snapshot") is False:
+            # Pas de snapshot (redémarrage Frigate, échec capture) : on ne perd
+            # PAS les person/car — alerte légère sans photo, comme sous-seuil.
+            if ev.get("label") in ("person", "car"):
+                t0 = ts
+                nom2 = (load_lieux().get("cameras", {}).get(ev["camera"], {}) or {}).get(
+                    "nom") or OBJ_FR.get(ev["camera"], ev["camera"])
+                lab2 = ev.get("label")
+                brief = (f"⚡ {OBJ_EMOJI.get(lab2, '📹')} {nom2} — "
+                         f"{OBJ_FR.get(lab2, lab2)} détecté "
+                         f"({int((ev.get('data') or {}).get('score', 0)*100)} %, sans photo) "
+                         f"à {time.strftime('%H:%M', time.localtime(t0))}")
+                fiche = (f"Surveillance {nom2} le {time.strftime('%d/%m/%Y à %Hh%M', time.localtime(t0))} "
+                         f"— {OBJ_FR.get(lab2, lab2)} détecté sans snapshot disponible, "
+                         f"alerte légère envoyée.")
+                msg_id, err = telegram_send(env, brief, silent=True)
+                if err:
+                    audit_trail(ev, "echec_envoi")
+                    queue_unsent(env, brief)
+                else:
+                    audit_trail(ev, "alerte_legere_sans_snapshot")
+                    hindsight_store(env, fiche, ev["camera"], lab2,
+                                    (ev.get("data") or {}).get("score", 0))
+                    last_sent[ev["camera"]] = time.time()
+                    print(f"[alerts] envoyé (sans photo): {brief[:90]}")
+                continue
+            audit_trail(ev, "ignore_sans_snapshot")
             continue
         label = ev.get("label")
         objets = settings.get("objets") or []
         if label not in objets and objets not in ("all", ["all"], None):
+            audit_trail(ev, "ignore_label")
             continue
         cam = ev["camera"]
         if in_quiet_hours(settings.get("heures_calme")):
+            audit_trail(ev, "ignore_heures_calme")
             continue
         # Garde du poulailler : la nuit, alertes prédateur avec pause courte + préfixe
         prefix, pause = "", settings.get("temps_pause", 60)
@@ -652,10 +791,14 @@ def process_once():
         if meta.get("continuation"):
             msg_id, err = telegram_send(env, brief, silent=True)
             if not err:
+                audit_trail(ev, "suite")
                 hindsight_store(env, fiche, cam, f"{label}_suite", meta["score"])
                 with open(os.path.join(HOME, "frigate", "alerts.log"), "a") as lf:
                     lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{cam}] {brief}\n")
                 last_sent[cam] = now
+            else:
+                audit_trail(ev, "echec_envoi")
+                queue_unsent(env, brief)
             continue
 
         # Filtre anti-bruit nocturne : insectes / araignées sur la lentille (faux positifs IR)
@@ -667,6 +810,7 @@ def process_once():
                                                     "aucun vehicule", "pas de personne"))
             if faux and personne_absente:
                 print("[alerts] filtré: artefact lentille (insecte/poussière)")
+                audit_trail(ev, "ignore_artefact")
                 last_sent[cam] = now
                 continue
 
@@ -684,12 +828,16 @@ def process_once():
             sonore = False
 
         clip = (fetch_clip(cam, ev["id"])
-                if settings.get("clip") and ev.get("has_clip") else None)
+                if settings.get("clip") and ev.get("has_clip")
+                and not meta.get("legere") else None)
         msg_id, err = telegram_send(env, brief, None if clip else photo,
                                     video_bytes=clip, silent=not sonore)
         if err:
             print(f"[alerts] erreur envoi: {err}", file=sys.stderr)
+            audit_trail(ev, "echec_envoi")
+            queue_unsent(env, brief, photo_bytes=photo)
         else:
+            audit_trail(ev, "alerte")
             op = hindsight_store(env, fiche, ev["camera"], ev["label"], ev["data"]["score"])
             last_sent[cam] = now
             # Dossier de preuves : nuit + (inconnu ou personne) → copie horodatée

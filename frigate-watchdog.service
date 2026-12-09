@@ -1,0 +1,7 @@
+[Unit]
+Description=Watchdog alertes caméras : rattrape les événements non notifiés, surveille watcher+Frigate
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /home/cyril/frigate/frigate-watchdog.py
+User=root

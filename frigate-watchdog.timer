@@ -1,0 +1,9 @@
+[Unit]
+Description=Toutes les 10 min : watchdog des alertes caméras
+
+[Timer]
+OnCalendar=*:0/10
+Persistent=true
+
+[Install]
+WantedBy=timers.target

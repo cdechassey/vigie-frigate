@@ -17,3 +17,6 @@ config/*
 !config/go2rtc_homekit.yml
 # Cache local
 transcriptions.log
+audit_state.json
+audit_trail.jsonl
+unsent.jsonl
