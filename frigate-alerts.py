@@ -11,6 +11,8 @@ import re
 import sys
 import time
 import base64
+import subprocess
+import tempfile
 import urllib.request
 
 import yaml  # noqa: PyYAML présent sur le système
@@ -290,16 +292,80 @@ def fetch_snapshot(cam, event_id):
         return None
 
 
+def _mp4_codec(data):
+    """Codec vidéo d'un mp4 en mémoire (probe rapide, None si illisible)."""
+    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+        f.write(data)
+        tmp = f.name
+    try:
+        p = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_name", "-of", "csv=p=0", tmp],
+            capture_output=True, text=True, timeout=15)
+        codec = (p.stdout or "").strip().splitlines()[0].strip() if p.stdout.strip() else None
+        return codec
+    except Exception:
+        return None
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def transcode_for_telegram(data, max_height=1080):
+    """H.265/4K → H.264 yuv420p faststart : c'est ce que Telegram sait lire.
+    Les flux mains Reolink sont tous en HEVC (même les URLs « h264 ») et
+    Telegram casse la lecture des clips HEVC — on transcode systématiquement
+    si le codec ne va pas."""
+    try:
+        codec = _mp4_codec(data)
+    except Exception:
+        codec = None
+    if codec in ("h264", "mpeg4", None):
+        return data
+    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+        f.write(data)
+        src = f.name
+    dst = src + ".h264.mp4"
+    try:
+        p = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+             "-fflags", "+genpts+discardcorrupt", "-i", src,
+             "-vf", f"scale=-2:'min({max_height},ih)'",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+             "-movflags", "+faststart", dst],
+            capture_output=True, text=True, timeout=90)
+        if p.returncode == 0 and os.path.getsize(dst) > 2000:
+            out = open(dst, "rb").read()
+            print(f"[alerts] clip transcodé {codec}→h264: {len(data)//1024} Ko → {len(out)//1024} Ko")
+            return out
+        print(f"[alerts] transcodage KO ({p.stderr.strip()[:120]}), envoi du clip brut", file=sys.stderr)
+        return data
+    except Exception as e:
+        print(f"[alerts] transcodage exception: {e}, envoi du clip brut", file=sys.stderr)
+        return data
+    finally:
+        for path in (src, dst):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+
 def fetch_clip(cam, event_id):
-    """Clip vidéo de l'événement (nécessite le record). None si indisponible."""
+    """Clip vidéo de l'événement (nécessite le record), prêt pour Telegram."""
     # 0.18 : la route est /api/events/{id}/clip.mp4 ; /api/{cam}/{ts1}/{ts2}/clip.mp4
     # est une autre route (plage horaire) qui renvoie "Event not found"
     url = f"{FRIGATE_API}/api/events/{event_id}/clip.mp4"
     try:
-        with urllib.request.urlopen(url, timeout=20) as r:
+        with urllib.request.urlopen(url, timeout=30) as r:
             data = r.read()
         # un clip mp4 valide commence par 4 octets de taille puis 'ftyp'
-        return data if len(data) > 2000 and data[4:8] == b"ftyp" else None
+        if not (len(data) > 2000 and data[4:8] == b"ftyp"):
+            return None
+        return transcode_for_telegram(data)
     except Exception:
         return None
 
