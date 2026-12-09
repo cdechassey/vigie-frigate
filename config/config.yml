@@ -51,10 +51,10 @@ cameras:
       inputs:
         - path:
             rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.104:554/h264Preview_01_sub
-          roles: [detect, record]
+          roles: [detect]  # l'enregistrement passe sur le main 4K
         - path:
             rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.104:554/h265Preview_01_main
-          roles: [audio]
+          roles: [record, audio]  # 4K H.265 : clips haute qualité + audio (une seule connexion)
           input_args:
             - -rtsp_transport
             - tcp
@@ -74,17 +74,16 @@ cameras:
       enhancement: 1
     snapshots:
       enabled: true
+      quality: 95
   cam_104_zoom:
     ffmpeg:
-      output_args:
-        record: preset-record-generic-audio-copy
       inputs:
-        - path: 
-            rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.104:554/h264Preview_02_sub
-          roles: [detect]
+        - path:
+            rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.104:554/h264Preview_02_main
+          roles: [detect, record]  # 1080p H.264 : LPR et IA sur 2,25× plus de pixels que le sub
     detect:
-      width: 896
-      height: 512
+      width: 1280
+      height: 720
     objects:
       track: [person, car, cat, dog]
     lpr:
@@ -92,6 +91,7 @@ cameras:
       enhancement: 1
     snapshots:
       enabled: true
+      quality: 95
   cam_150:
     ffmpeg:
       output_args:
@@ -122,6 +122,7 @@ cameras:
       enhancement: 1
     snapshots:
       enabled: true
+      quality: 95
   cam_106:
     ffmpeg:
       output_args:
@@ -152,15 +153,16 @@ cameras:
       enhancement: 1
     snapshots:
       enabled: true
+      quality: 95
   cam_147:
     ffmpeg:
       inputs:
         - path:
             rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.147:554/h264Preview_01_sub
-          roles: [detect, record]
+          roles: [detect]  # l'enregistrement passe sur le main 4K
         - path:
-            rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.147:554/h265Preview_01_main
-          roles: [audio]
+            rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.147:554/h264Preview_01_main
+          roles: [record, audio]  # 4K H.264 (l'ancien h265 main n'existe pas sur cette caméra) : clips haute qualité + audio réparé
           input_args:
             - -rtsp_transport
             - tcp
@@ -180,6 +182,7 @@ cameras:
       enhancement: 1
     snapshots:
       enabled: true
+      quality: 95
   cam_147_zoom:
     ffmpeg:
       inputs:
@@ -196,5 +199,6 @@ cameras:
       enhancement: 1
     snapshots:
       enabled: true
+      quality: 95
 
 version: 0.18-0
