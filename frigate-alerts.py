@@ -532,6 +532,24 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
         print(f"[alerts] skip score {label} {int(score*100)}% < {int(seuil*100)}% ({cam}) → digest",
               file=sys.stderr)
         return None
+
+    # ── Events AUDIO (speech) : le déclencheur est le micro, pas le détecteur
+    # visuel. Demander une description d'image invite l'IA à inventer (ex.
+    # « petit chien blanc » sur une pelouse vide du 09/12) → alerte sonore :
+    # texte factuel + photo de contexte, JAMAIS de description IA de l'image.
+    if label == "speech":
+        t0 = ev.get("start_time", time.time())
+        photo_son = fetch_snapshot(cam, ev["id"]) if settings.get("photo", True) else None
+        brief = (f"🔊 {nom} — Voix/parole détectée ({int(score*100)} %) "
+                 f"à {time.strftime('%H:%M', time.localtime(t0))}")
+        fiche = (f"Audio {nom} le {time.strftime('%d/%m/%Y à %Hh%M', time.localtime(t0))} — "
+                 f"parole détectée à {int(score*100)} % (event speech). Photo jointe à titre "
+                 f"de contexte ; aucune description visuelle produite car aucune détection "
+                 f"d'objet ne corrobore l'image.")
+        meta = {"audio": True, "score": score, "label": label, "cam": cam,
+                "start_time": t0, "face": None, "plate": None, "nouveaute": None}
+        return brief, photo_son, fiche, meta
+
     detail = settings.get("detail", "normal")
 
     face, plate = None, None
