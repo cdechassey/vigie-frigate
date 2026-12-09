@@ -19,8 +19,8 @@ audio_transcription:
   enabled: true
   language: fr
   live_enabled: true
-  model_size: large
-  device: GPU
+  model_size: small
+  device: CPU  # le GPU est saturé par Bonsai (libcublas) ; small CPU suffit
 
 detectors:
   cpu0:
