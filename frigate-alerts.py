@@ -367,7 +367,10 @@ def transcribe_speech(event_id, timeout=90):
         with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
             f.write(data)
             src = f.name
-        wav = src + ".16k.wav"
+        # cache partagé avec l'interface d'étiquetage + l'identification
+        cache_dir = "/home/cyril/frigate/media/voix"
+        os.makedirs(cache_dir, exist_ok=True)
+        wav = os.path.join(cache_dir, event_id.replace('/', '_') + ".wav")
         p = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src,
                             "-map", "0:a:0", "-ar", "16000", "-ac", "1", wav],
                            capture_output=True, text=True, timeout=60)
@@ -585,22 +588,38 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
         photo_son = fetch_snapshot(cam, ev["id"]) if settings.get("photo", True) else None
         # Transcription whisper : le contenu réel de ce qui a été dit
         transcript = transcribe_speech(ev["id"])
+        # Identification du locuteur par empreinte vocale (profils consolides
+        # via l'interface http://192.168.0.190:8890)
+        qui = None
+        sim_txt = ""
+        try:
+            import voix_intel
+            wp = (os.path.join("/home/cyril/frigate/media/voix",
+                               ev["id"].replace('/', '_') + ".wav"))
+            if os.path.exists(wp) and os.path.getsize(wp) > 2000:
+                qui, sim = voix_intel.identify(wp)
+                sim_txt = f" ({int(sim*100)} %)" if qui else ""
+        except Exception as e:
+            print(f"[alerts] identification voix KO: {str(e)[:60]}", file=sys.stderr)
+        qui_txt = f"Voix de {qui}{sim_txt}" if qui else "Voix/parole détectée"
         if transcript:
             t_short = transcript if len(transcript) <= 180 else transcript[:177] + "…"
-            brief = (f"🔊 {nom} — Voix détectée ({int(score*100)} %) "
+            brief = (f"🔊 {nom} — {qui_txt} ({int(score*100)} %) "
                      f"à {time.strftime('%H:%M', time.localtime(t0))} :\n"
                      f"« {t_short} »")
             fiche = (f"Audio {nom} le {time.strftime('%d/%m/%Y à %Hh%M', time.localtime(t0))} — "
-                     f"parole détectée à {int(score*100)} % (event speech). Transcription whisper : "
-                     f"« {transcript} ». Photo jointe à titre de contexte ; aucune description "
-                     f"visuelle produite car aucune détection d'objet ne corrobore l'image.")
+                     f"parole détectée à {int(score*100)} % (event speech), locuteur : {qui or 'inconnu'}. "
+                     f"Transcription whisper : « {transcript} ». Photo jointe à titre de contexte ; "
+                     f"aucune description visuelle produite car aucune détection d'objet ne "
+                     f"corrobore l'image.")
         else:
-            brief = (f"🔊 {nom} — Voix/parole détectée ({int(score*100)} %) "
+            brief = (f"🔊 {nom} — {qui_txt} ({int(score*100)} %) "
                      f"à {time.strftime('%H:%M', time.localtime(t0))}")
             fiche = (f"Audio {nom} le {time.strftime('%d/%m/%Y à %Hh%M', time.localtime(t0))} — "
-                     f"parole détectée à {int(score*100)} % (event speech). Pas de transcription "
-                     f"disponible. Photo jointe à titre de contexte ; aucune description visuelle "
-                     f"produite car aucune détection d'objet ne corrobore l'image.")
+                     f"parole détectée à {int(score*100)} % (event speech), locuteur : {qui or 'inconnu'}. "
+                     f"Pas de transcription disponible. Photo jointe à titre de contexte ; aucune "
+                     f"description visuelle produite car aucune détection d'objet ne corrobore "
+                     f"l'image.")
         meta = {"audio": True, "score": score, "label": label, "cam": cam,
                 "start_time": t0, "face": None, "plate": None, "nouveaute": None}
         return brief, photo_son, fiche, meta

@@ -11,4 +11,7 @@ vehicules:
   ajoute: '2026-12-08'
 - desc: Berline grise/rouge se rapprochant de la maison.
   ajoute: '2026-12-09'
+- desc: utilitaire gris inconnu, fourgonnette utilitaire, garé sur l'allée, bloquant
+    partiellement l'accès
+  ajoute: '2026-12-09'
 personnes: []

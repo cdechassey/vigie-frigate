@@ -20,3 +20,4 @@ transcriptions.log
 audit_state.json
 audit_trail.jsonl
 unsent.jsonl
+voix_profils.json
