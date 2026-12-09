@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Interface d'étiquetage des voix — http://192.168.0.190:8890
 
-Liste les events speech de Frigate, propose l'audio à écouter, et l'utilisateur
-nomme le locuteur. Chaque attribution consolide un profil d'empreinte vocale
-(voix_intel.py) utilisé ensuite par frigate-alerts.py pour identifier les voix.
+Liste les events speech de Frigate, diarise chaque extrait (N voix), affiche la
+timeline des segments par locuteur ; l'utilisateur nomme chaque voix, ce qui
+consolide les profils d'empreintes (voix_intel.py) utilisés par frigate-alerts.
 """
 import json
 import os
@@ -11,7 +11,7 @@ import subprocess
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 import voix_intel
 
@@ -29,7 +29,7 @@ os.makedirs(WAV_DIR, exist_ok=True)
 PAGE = """<!doctype html><html lang="fr"><head><meta charset="utf-8">
 <title>Étiquetage des voix — Vigie</title><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
-body{font-family:system-ui,sans-serif;max-width:860px;margin:0 auto;padding:16px;background:#111;color:#eee}
+body{font-family:system-ui,sans-serif;max-width:880px;margin:0 auto;padding:16px;background:#111;color:#eee}
 h1{font-size:1.3em} h2{font-size:1.05em;margin-top:28px;color:#9cf}
 .card{background:#1c1c1e;border-radius:10px;padding:12px 14px;margin:10px 0}
 .meta{color:#aaa;font-size:.85em}
@@ -38,58 +38,104 @@ input{padding:7px 10px;border-radius:6px;border:1px solid #444;background:#2a2a2
 button{padding:7px 14px;border-radius:6px;border:0;background:#2f6fed;color:#fff;cursor:pointer;font-size:1em}
 button.gris{background:#555}
 .trans{margin-top:6px;font-style:italic;color:#ccc;display:none}
+.timeline{display:flex;height:34px;border-radius:6px;overflow:hidden;margin:8px 0;gap:2px}
+.seg{cursor:pointer;min-width:8px;display:flex;align-items:center;justify-content:center;
+     font-size:.72em;color:#fff;font-weight:600;overflow:hidden;white-space:nowrap}
+.seg.v0{background:#2f6fed}.seg.v1{background:#e08c3c}.seg.v2{background:#38a169}.seg.v3{background:#b060c0}
+.vrow{display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap}
+.dot{width:14px;height:14px;border-radius:4px;flex:none}
+.dot.v0{background:#2f6fed}.dot.v1{background:#e08c3c}.dot.v2{background:#38a169}.dot.v3{background:#b060c0}
+.vtxt{color:#ccc;font-size:.9em}
+.ok{color:#6f6;font-weight:bold}
+.vide{color:#888;font-style:italic}
 .stats{display:flex;gap:10px;flex-wrap:wrap}
 .stat{background:#1c1c1e;border-radius:8px;padding:8px 14px;font-size:.9em}
-.vide{color:#888;font-style:italic}
-.ok{color:#6f6;font-weight:bold}
+.segtext{color:#aaa;font-size:.82em;font-style:italic}
 </style></head><body>
 <h1>🎙️ Étiquetage des voix</h1>
-<p class="meta">Écoute un extrait, dis qui parle, enregistre. Chaque nom consolide le profil
-utilisé par les alertes pour identifier les voix. Les extraits non intelligibles → « Bruit/artefact ».</p>
+<p class="meta">Chaque extrait est découpé en segments de parole, regroupés par voix (couleurs).
+Clique un segment pour l'écouter seul + voir ce qui y est dit. Nomme chaque voix → les profils
+se consolident et les alertes identifieront les locuteurs.</p>
 <h2>Profils</h2><div class="stats" id="stats"></div>
 <h2>À nommer</h2><div id="liste"><span class="vide">chargement…</span></div>
 <script>
 const NOMS = @NOMS@;
+const lecteur = new Audio();
+async function j(u){ return (await fetch(u)).json(); }
 async function charger(){
-  const evs = await (await fetch('/events')).json();
-  const lab = await (await fetch('/labels')).json();
-  const stats = await (await fetch('/stats')).json();
+  const evs = await j('/events'); const lab = await j('/labels');
+  const stats = await j('/stats');
   document.getElementById('stats').innerHTML = Object.keys(stats).length
-    ? Object.entries(stats).map(([n,s])=>`<div class="stat"><b>${n}</b> — ${s.n} extrait(s), maj ${s.maj}</div>`).join('')
-    : '<span class="vide">aucun profil — commence par nommer un extrait</span>';
+    ? Object.entries(stats).map(([n,s])=>`<div class="stat"><b>${n}</b> — ${s.n} fenêtres, maj ${s.maj}</div>`).join('')
+    : '<span class="vide">aucun profil — commence par nommer une voix</span>';
   const restants = evs.filter(e => !lab[e.id]);
   document.getElementById('liste').innerHTML = restants.length ? restants.map(e =>
     `<div class="card" id="c${e.id}">
       <div class="meta">${e.h} — ${e.cam_nom} — score ${e.score}%</div>
-      <audio controls preload="none" src="/audio/${e.id}"></audio>
-      <div><button class="gris" onclick="transcrire('${e.id}')">💬 Transcrire</button>
+      <div><button class="gris" onclick="transcrire('${e.id}')">💬 Transcrire tout</button>
       <div class="trans" id="t${e.id}"></div></div>
-      <div style="margin-top:8px">
-        <input list="noms" id="n${e.id}" placeholder="Qui parle ? ex: Cyril" style="width:220px">
-        <button onclick="nommer('${e.id}')">Enregistrer</button>
-        <button class="gris" onclick="nommer('${e.id}','__bruit__')">Bruit/artefact</button>
-      </div></div>`).join('')
+      <div class="timeline" id="tl${e.id}"><span class="vide">diarisation…</span></div>
+      <div id="vr${e.id}"><span class="vide">chargement segments…</span></div>
+      <div style="margin-top:6px"><button class="gris" onclick="nomTout('${e.id}')">Tout = une seule personne</button>
+      <button class="gris" onclick="nomBruit('${e.id}')">Bruit/artefact</button></div>
+    </div>`).join('')
     : '<span class="vide">tout est étiqueté — les nouveaux events speech apparaîtront ici</span>';
   const dl = document.createElement('datalist'); dl.id='noms';
   dl.innerHTML = NOMS.map(n=>`<option value="${n}">`).join('');
   document.body.appendChild(dl);
+  restants.forEach(e => chargerSegs(e.id));
+}
+async function chargerSegs(id){
+  try {
+    const segs = await j('/segments/'+id);
+    const lab = await j('/labels/'+id);
+    if(!segs.length){ document.getElementById('vr'+id).innerHTML = '<span class="vide">aucun segment de parole détecté</span>'; return; }
+    document.getElementById('tl'+id).innerHTML = segs.map(s =>
+      `<div class="seg v${s.v%4}" style="flex-grow:${(s.e-s.s).toFixed(2)}"
+        title="Voix ${s.v+1} (${(s.e-s.s).toFixed(1)} s)"
+        onclick="clic('${id}',${s.s},${s.e},${s.v})">V${s.v+1}</div>`).join('');
+    const voix = [...new Set(segs.map(s=>s.v))].sort((a,b)=>a-b);
+    const labv = (lab && typeof lab === 'object' && !(lab instanceof Array)) ? lab : {};
+    document.getElementById('vr'+id).innerHTML = voix.map(v => {
+      const nom = labv['v'+v];
+      const duree = segs.filter(s=>s.v===v).reduce((a,s)=>a+(s.e-s.s),0).toFixed(1);
+      if(nom) return `<div class="vrow"><div class="dot v${v%4}"></div><span class="vtxt">Voix ${v+1} (${duree} s)</span><span class="ok">✓ ${nom==='__bruit__'?'bruit':nom}</span></div>`;
+      return `<div class="vrow"><div class="dot v${v%4}"></div><span class="vtxt">Voix ${v+1} (${duree} s)</span>
+        <input list="noms" id="n${id}_${v}" placeholder="Qui parle ? ex: Cyril" style="width:190px">
+        <button onclick="nomVoice('${id}',${v})">Enregistrer</button>
+        <button class="gris" onclick="nomVoiceBruit('${id}',${v})">Bruit</button>
+        <span class="segtext" id="tx${id}_${v}"></span></div>`;
+    }).join('');
+  } catch(e){ document.getElementById('vr'+id).innerHTML = '<span class="vide">segmentation indisponible</span>'; }
+}
+function clic(id, s, e, v){
+  lecteur.pause(); lecteur.src = '/audio/'+id+'#t='+s+','+e; lecteur.play();
+  const el = document.getElementById('tx'+id+'_'+v);
+  if(el){ el.textContent = '…'; j('/transcrit/'+id+'?s='+s+'&e='+e).then(r =>
+    el.textContent = r.txt ? '« '+r.txt+' »' : ''); }
 }
 async function transcrire(id){
   const el = document.getElementById('t'+id); el.style.display='block'; el.textContent='transcription en cours…';
-  const r = await (await fetch('/transcrit/'+id)).json();
-  el.textContent = r.txt ? '« ' + r.txt + ' »' : '(aucune parole intelligible)';
+  const r = await j('/transcrit/'+id);
+  el.textContent = r.txt ? '« '+r.txt+' »' : '(aucune parole intelligible)';
 }
-async function nommer(id, bruit){
-  const nom = bruit || document.getElementById('n'+id).value.trim();
-  if(!nom){ alert('entre un nom'); return; }
-  const r = await (await fetch('/nom', {method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({id, nom})})).json();
-  if(r.ok){ document.getElementById('c'+id).style.opacity=.4;
-    document.getElementById('c'+id).insertAdjacentHTML('beforeend','<div class="ok">✓ '+nom+'</div>');
-    charger(); }
-  else alert('erreur : '+r.err);
+async function post(body){ return (await fetch('/nom', {method:'POST',
+  headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)})).json(); }
+async function nomVoice(id, v){
+  const n = document.getElementById('n'+id+'_'+v).value.trim();
+  if(!n){ alert('entre un nom'); return; }
+  const r = await post({id, v, nom: n});
+  if(r.ok){ chargerSegs(id); charger(); } else alert('erreur : '+r.err);
 }
-charger(); setInterval(()=>{ if(!document.querySelector('audio[controls]:hover')) charger(); }, 60000);
+async function nomVoiceBruit(id, v){ await post({id, v, nom: '__bruit__'}); chargerSegs(id); }
+async function nomTout(id){
+  const n = prompt('Un seul locuteur sur tout le — son nom ?');
+  if(!n) return;
+  const r = await post({id, nom: n});
+  if(r.ok){ charger(); } else alert('erreur : '+r.err);
+}
+async function nomBruit(id){ await post({id, nom: '__bruit__'}); charger(); }
+charger(); setInterval(()=>{ if(!document.querySelector('audio:hover')) charger(); }, 60000);
 </script></body></html>"""
 
 
@@ -134,14 +180,42 @@ def wav_path(event_id):
     return p if r.returncode == 0 else None
 
 
-def transcrire(event_id):
-    """Whisper large-v3 dans le conteneur (avec cache disque)."""
-    cache = os.path.join(WAV_DIR, event_id.replace('/', '_') + ".txt")
+def segments_cached(event_id):
+    """Diarisation avec cache disque (empreintes incluses pour label_voice)."""
+    p = os.path.join(WAV_DIR, event_id.replace('/', '_') + ".seg.json")
+    if os.path.exists(p):
+        try:
+            return json.load(open(p))
+        except Exception:
+            pass
+    wp = wav_path(event_id)
+    if not wp:
+        return []
+    segs = voix_intel.segmenter(wp)
+    if segs:
+        tmp = p + ".tmp"
+        json.dump(segs, open(tmp, "w"))
+        os.replace(tmp, p)
+    return segs
+
+
+def transcrire(event_id, s=None, e=None):
+    """Whisper large-v3 dans le conteneur (cache .txt, par plage optionnelle)."""
+    suffix = f"_{s}_{e}" if (s is not None and e is not None) else ""
+    cache = os.path.join(WAV_DIR, event_id.replace('/', '_') + suffix + ".txt")
     if os.path.exists(cache):
         return open(cache).read().strip()
     wp = wav_path(event_id)
     if not wp:
         return None
+    if s is not None and e is not None:
+        cut = wp.replace(".wav", f"{suffix}.wav")
+        if not os.path.exists(cut):
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", str(s),
+                            "-to", str(e), "-i", wp, cut], capture_output=True, timeout=60)
+        src = cut
+    else:
+        src = wp
     code = ("import sys, tempfile, os\n"
             "from faster_whisper import WhisperModel\n"
             "m = WhisperModel('large-v3', device='cpu', compute_type='int8', "
@@ -152,7 +226,7 @@ def transcrire(event_id):
             "segs, info = m.transcribe(tf.name, language='fr', beam_size=1, vad_filter=True)\n"
             "print(' '.join(s.text for s in segs).strip())\n"
             "os.unlink(tf.name)\n")
-    with open(wp, 'rb') as f:
+    with open(src, 'rb') as f:
         r = subprocess.run(["docker", "exec", "-i", "frigate", "python3", "-c", code],
                            stdin=f, capture_output=True, text=True, timeout=180)
     txt = (r.stdout or "").strip()
@@ -171,9 +245,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        path = urlparse(self.path).path
+        u = urlparse(self.path)
+        path, q = u.path, parse_qs(u.query)
         if path in ('/', '/index.html'):
-            html = PAGE.replace('@NOMS@', json.dumps(sorted(voix_intel._load().get('profils', {}).keys())))
+            noms = sorted({p.get("nom", k) for k, p in
+                           voix_intel._load().get('profils', {}).items()})
+            html = PAGE.replace('@NOMS@', json.dumps(noms))
             body = html.encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -186,6 +263,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(voix_intel._load().get('labels', {}))
         elif path == '/stats':
             self._json(voix_intel.stats())
+        elif path.startswith('/labels/'):
+            self._json(voix_intel._load().get('labels', {}).get(path[len('/labels/'):]))
         elif path.startswith('/audio/'):
             eid = path[len('/audio/'):]
             try:
@@ -200,12 +279,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
             except Exception as e:
                 self._json({"err": str(e)[:120]}, 500)
+        elif path.startswith('/segments/'):
+            eid = path[len('/segments/'):]
+            try:
+                self._json([{"s": s['s'], "e": s['e'], "v": s['v']}
+                            for s in segments_cached(eid)])
+            except Exception as e:
+                self._json({"err": str(e)[:120]}, 500)
         elif path.startswith('/transcrit/'):
             eid = path[len('/transcrit/'):]
+            s, e = q.get('s', [None])[0], q.get('e', [None])[0]
             try:
-                self._json({"txt": transcrire(eid)})
-            except Exception as e:
-                self._json({"txt": None, "err": str(e)[:120]}, 500)
+                self._json({"txt": transcrire(eid, s, e)})
+            except Exception as ex:
+                self._json({"txt": None, "err": str(ex)[:120]}, 500)
         else:
             self._json({"err": "inconnu"}, 404)
 
@@ -218,6 +305,11 @@ class Handler(BaseHTTPRequestHandler):
             eid, nom = str(req['id']), str(req['nom']).strip()
             if not nom:
                 return self._json({"ok": False, "err": "nom vide"})
+            if req.get('v') is not None:
+                segs = [s for s in segments_cached(eid) if s['v'] == req['v']]
+                n_emb = voix_intel.label_voice(eid, req['v'], nom, segs)
+                return self._json({"ok": True, "nom": nom,
+                                   "note": "" if n_emb else " (trop court, pas d'empreinte)"})
             wp = wav_path(eid)
             if not wp:
                 return self._json({"ok": False, "err": "audio indisponible"})
