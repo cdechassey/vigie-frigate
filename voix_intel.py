@@ -44,13 +44,16 @@ def encoder_instance():
 
 
 def embed_wav(wav_path):
-    """Empreinte (256,) d'un wav 16 kHz mono, None si parole trop courte."""
+    """Empreintes (256,) d'un wav 16 kHz mono — retourne la LISTE des empreintes
+    partielles (fenêtres de ~2,75 s) pour un profil plus robuste, None si parole
+    trop courte."""
     try:
         from resemblyzer import preprocess_wav
         wav = preprocess_wav(wav_path)
         if len(wav) < 16000:          # < 1 s de signal → inutilisable
             return None
-        return encoder_instance().embed_utterance(wav)
+        _, partials, _ = encoder_instance().embed_utterance(wav, return_partials=True)
+        return [p for p in partials] if len(partials) else None
     except Exception as e:
         import sys
         print(f"[voix] embed KO: {str(e)[:80]}", file=sys.stderr)
@@ -62,30 +65,34 @@ def label_event(event_id, nom, wav_path):
     data = _load()
     emb = embed_wav(wav_path)
     data["labels"][str(event_id)] = nom
-    if emb is not None and nom != "__bruit__":
+    if emb and nom != "__bruit__":
         prof = data["profils"].setdefault(nom, {"embeddings": [], "events": [], "maj": 0})
-        prof["embeddings"].append([round(float(x), 5) for x in emb])
+        prof["embeddings"].extend([[float(v) for v in arr] for arr in emb])
         prof["events"].append(str(event_id))
         prof["maj"] = time.time()
-        # garde au max 30 empreintes par profil (les plus récentes)
-        if len(prof["embeddings"]) > 30:
-            prof["embeddings"] = prof["embeddings"][-30:]
+        # garde au max 200 empreintes partielles par profil (les plus récentes)
+        if len(prof["embeddings"]) > 200:
+            prof["embeddings"] = prof["embeddings"][-200:]
             prof["events"] = prof["events"][-30:]
     _save(data)
     return emb is not None
 
 
 def identify(wav_path):
-    """(nom, similarité) du meilleur profil, ou (None, best_sim)."""
+    """(nom, similarité) du meilleur profil sur la meilleure fenêtre partielle,
+    ou (None, best_sim)."""
     emb = embed_wav(wav_path)
-    if emb is None:
+    if not emb:
         return None, 0.0
     data = _load()
     best, best_sim = None, 0.0
     for nom, prof in data.get("profils", {}).items():
-        for ref in prof.get("embeddings", []):
-            sim = float(np.dot(emb, np.array(ref)) /
-                        (np.linalg.norm(emb) * np.linalg.norm(ref) + 1e-9))
+        refs = np.array(prof.get("embeddings", []))
+        if refs.ndim != 2 or not len(refs):
+            continue
+        for p in emb:
+            sims = np.dot(refs, p) / (np.linalg.norm(refs, axis=1) * np.linalg.norm(p) + 1e-9)
+            sim = float(sims.max())
             if sim > best_sim:
                 best, best_sim = nom, sim
     if best_sim >= SEUIL_MATCH and best:
