@@ -1,0 +1,15 @@
+[Unit]
+Description=Interface d'étiquetage des voix (Vigie)
+After=network-online.target frigate.service
+
+[Service]
+Type=simple
+User=cyril
+WorkingDirectory=/home/cyril/frigate
+ExecStart=/usr/bin/python3 /home/cyril/frigate/voix_app.py
+Environment="PATH=/home/cyril/.hermes/tools/ffmpeg-9.0.1-linux-x64/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/bin"
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
