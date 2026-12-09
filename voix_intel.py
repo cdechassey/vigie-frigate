@@ -60,15 +60,24 @@ def embed_wav(wav_path):
         return None
 
 
+def _key(nom):
+    """Clé de profil insensible à la casse (Bertille = bertille)."""
+    return nom.strip().casefold()
+
+
 def label_event(event_id, nom, wav_path):
     """Enregistre l'attribution d'un event et consolide le profil."""
     data = _load()
     emb = embed_wav(wav_path)
     data["labels"][str(event_id)] = nom
     if emb and nom != "__bruit__":
-        prof = data["profils"].setdefault(nom, {"embeddings": [], "events": [], "maj": 0})
+        key = _key(nom)
+        prof = data["profils"].setdefault(
+            key, {"nom": nom, "embeddings": [], "events": [], "maj": 0})
+        prof.setdefault("nom", nom)   # la première casse rencontrée gagne
         prof["embeddings"].extend([[float(v) for v in arr] for arr in emb])
-        prof["events"].append(str(event_id))
+        if str(event_id) not in prof["events"]:
+            prof["events"].append(str(event_id))
         prof["maj"] = time.time()
         # garde au max 200 empreintes partielles par profil (les plus récentes)
         if len(prof["embeddings"]) > 200:
@@ -79,14 +88,14 @@ def label_event(event_id, nom, wav_path):
 
 
 def identify(wav_path):
-    """(nom, similarité) du meilleur profil sur la meilleure fenêtre partielle,
-    ou (None, best_sim)."""
+    """(nom affiché, similarité) du meilleur profil sur la meilleure fenêtre
+    partielle, ou (None, best_sim)."""
     emb = embed_wav(wav_path)
     if not emb:
         return None, 0.0
     data = _load()
     best, best_sim = None, 0.0
-    for nom, prof in data.get("profils", {}).items():
+    for key, prof in data.get("profils", {}).items():
         refs = np.array(prof.get("embeddings", []))
         if refs.ndim != 2 or not len(refs):
             continue
@@ -94,7 +103,7 @@ def identify(wav_path):
             sims = np.dot(refs, p) / (np.linalg.norm(refs, axis=1) * np.linalg.norm(p) + 1e-9)
             sim = float(sims.max())
             if sim > best_sim:
-                best, best_sim = nom, sim
+                best, best_sim = prof.get("nom", key), sim
     if best_sim >= SEUIL_MATCH and best:
         return best, best_sim
     if best_sim >= SEUIL_PROBABLE and best:
@@ -104,6 +113,6 @@ def identify(wav_path):
 
 def stats():
     data = _load()
-    return {nom: {"n": len(p.get("embeddings", [])),
-                  "maj": time.strftime('%d/%m %H:%M', time.localtime(p.get("maj", 0)))}
-            for nom, p in data.get("profils", {}).items()}
+    return {p.get("nom", key): {"n": len(p.get("embeddings", [])),
+                                "maj": time.strftime('%d/%m %H:%M', time.localtime(p.get("maj", 0)))}
+            for key, p in data.get("profils", {}).items()}
