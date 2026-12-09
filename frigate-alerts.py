@@ -354,6 +354,49 @@ def transcode_for_telegram(data, max_height=1080):
                 pass
 
 
+def transcribe_speech(event_id, timeout=90):
+    """Transcrit l'audio d'un event speech via whisper large-v3 dans le conteneur
+    Frigate. Retourne le texte ou None (lent ~30-60 s mais les events speech
+    sont rares ; le GPU est saturé par Bonsai → CPU int8)."""
+    url = f"{FRIGATE_API}/api/events/{event_id}/clip.mp4"
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            data = r.read()
+        if not (len(data) > 2000 and data[4:8] == b"ftyp"):
+            return None
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+            f.write(data)
+            src = f.name
+        wav = src + ".16k.wav"
+        p = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src,
+                            "-map", "0:a:0", "-ar", "16000", "-ac", "1", wav],
+                           capture_output=True, text=True, timeout=60)
+        os.unlink(src)
+        if p.returncode != 0 or not os.path.exists(wav) or os.path.getsize(wav) < 2000:
+            return None
+        code = ("import sys, io\n"
+                "from faster_whisper import WhisperModel\n"
+                "m = WhisperModel('large-v3', device='cpu', compute_type='int8', "
+                "download_root='/config/model_cache')\n"
+                "data = sys.stdin.buffer.read()\n"
+                "import tempfile, os\n"
+                "tf = tempfile.NamedTemporaryFile(suffix='.wav', delete=False)\n"
+                "tf.write(data); tf.close()\n"
+                "segs, info = m.transcribe(tf.name, language='fr', beam_size=1, "
+                "vad_filter=True)\n"
+                "print(' '.join(s.text for s in segs).strip())\n"
+                "os.unlink(tf.name)\n")
+        with open(wav, "rb") as f:
+            p2 = subprocess.run(["docker", "exec", "-i", "frigate", "python3", "-c", code],
+                                stdin=f, capture_output=True, text=True, timeout=timeout)
+        os.unlink(wav)
+        txt = (p2.stdout or "").strip()
+        return txt if (p2.returncode == 0 and txt) else None
+    except Exception as e:
+        print(f"[alerts] transcription speech KO: {str(e)[:80]}", file=sys.stderr)
+        return None
+
+
 def fetch_clip(cam, event_id):
     """Clip vidéo de l'événement (nécessite le record), prêt pour Telegram."""
     # 0.18 : la route est /api/events/{id}/clip.mp4 ; /api/{cam}/{ts1}/{ts2}/clip.mp4
@@ -540,12 +583,24 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
     if label == "speech":
         t0 = ev.get("start_time", time.time())
         photo_son = fetch_snapshot(cam, ev["id"]) if settings.get("photo", True) else None
-        brief = (f"🔊 {nom} — Voix/parole détectée ({int(score*100)} %) "
-                 f"à {time.strftime('%H:%M', time.localtime(t0))}")
-        fiche = (f"Audio {nom} le {time.strftime('%d/%m/%Y à %Hh%M', time.localtime(t0))} — "
-                 f"parole détectée à {int(score*100)} % (event speech). Photo jointe à titre "
-                 f"de contexte ; aucune description visuelle produite car aucune détection "
-                 f"d'objet ne corrobore l'image.")
+        # Transcription whisper : le contenu réel de ce qui a été dit
+        transcript = transcribe_speech(ev["id"])
+        if transcript:
+            t_short = transcript if len(transcript) <= 180 else transcript[:177] + "…"
+            brief = (f"🔊 {nom} — Voix détectée ({int(score*100)} %) "
+                     f"à {time.strftime('%H:%M', time.localtime(t0))} :\n"
+                     f"« {t_short} »")
+            fiche = (f"Audio {nom} le {time.strftime('%d/%m/%Y à %Hh%M', time.localtime(t0))} — "
+                     f"parole détectée à {int(score*100)} % (event speech). Transcription whisper : "
+                     f"« {transcript} ». Photo jointe à titre de contexte ; aucune description "
+                     f"visuelle produite car aucune détection d'objet ne corrobore l'image.")
+        else:
+            brief = (f"🔊 {nom} — Voix/parole détectée ({int(score*100)} %) "
+                     f"à {time.strftime('%H:%M', time.localtime(t0))}")
+            fiche = (f"Audio {nom} le {time.strftime('%d/%m/%Y à %Hh%M', time.localtime(t0))} — "
+                     f"parole détectée à {int(score*100)} % (event speech). Pas de transcription "
+                     f"disponible. Photo jointe à titre de contexte ; aucune description visuelle "
+                     f"produite car aucune détection d'objet ne corrobore l'image.")
         meta = {"audio": True, "score": score, "label": label, "cam": cam,
                 "start_time": t0, "face": None, "plate": None, "nouveaute": None}
         return brief, photo_son, fiche, meta
