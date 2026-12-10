@@ -14,4 +14,8 @@ vehicules:
 - desc: utilitaire gris inconnu, fourgonnette utilitaire, garé sur l'allée, bloquant
     partiellement l'accès
   ajoute: '2026-12-09'
+- desc: Homme adulte se déplaçant vers l'atelier
+  ajoute: '2026-12-10'
+- desc: utilitaire blanc, probablement 4x4, stationné sur la pelouse
+  ajoute: '2026-12-10'
 personnes: []
