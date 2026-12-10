@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -201,12 +202,137 @@ def segments_cached(event_id):
     return segs
 
 
+def hinds_fiches():
+    """Fiches audio/speech de Hindsight (cache 10 min, fichier JSON)."""
+    import calendar
+    p = os.path.join(WAV_DIR, "hindsight_fiches.json")
+    now = time.time()
+    try:
+        c = json.load(open(p))
+        if now - c.get("ts", 0) < 600:
+            return c.get("fiches", [])
+    except Exception:
+        c = {"ts": 0, "fiches": []}
+    envh = {}
+    for line in open('/home/cyril/.hermes/.env'):
+        if '=' in line and not line.strip().startswith('#'):
+            k, v = line.strip().split('=', 1); envh[k.strip()] = v.strip()
+    KEY = envh.get('HINDSIGHT_API_KEY', '')
+    fiches = []
+    if KEY:
+        try:
+            for offset in range(0, 4000, 200):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:8888/v1/default/banks/Hermes/memories/list"
+                    f"?limit=200&offset={offset}",
+                    headers={'Authorization': f'Bearer {KEY}'})
+                items = json.loads(urllib.request.urlopen(req, timeout=30).read()).get('items', [])
+                if not items:
+                    break
+                last = items[-1].get('date', '')
+                for m in items:
+                    t = m.get('text', '')
+                    low = t.lower()
+                    if (t.startswith('Audio ') or 'parole détectée' in low
+                            or 'voix' in low and 'détect' in low):
+                        fiches.append({"date": m.get('date', ''), "text": t[:600]})
+                if last and last[:10] < time.strftime('%Y-%m-%d', time.gmtime(now - 7 * 86400)):
+                    break
+        except Exception as e:
+            print(f"[voix] hindsight list KO: {str(e)[:80]}", file=sys.stderr)
+    json.dump({"ts": now, "fiches": fiches}, open(p, 'w'), ensure_ascii=False)
+    return fiches
+
+
+def _parse_fiche_epoch(date_str):
+    """Époque d'une date de fiche — interprétée UTC ET heure locale (les fiches
+    anciennes sont en UTC, les récentes en heure de Paris)."""
+    import calendar
+    from datetime import datetime
+    s = date_str.replace('T', ' ')[:19]
+    try:
+        dt = datetime.strptime(s, '%Y-%m-%d %H:%M:%S')
+        return calendar.timegm(dt.timetuple()), time.mktime(dt.timetuple())
+    except Exception:
+        return None, None
+
+
+def hinds_match(start_epoch, extract=True):
+    """Fiche Hindsight la plus proche (±150 s) de l'event. Parmi les fiches à
+    équidistance, priorité à celles contenant une transcription exploitable.
+    Retourne (fiche, transcription_ou_None)."""
+    candidates = []
+    for f in hinds_fiches():
+        eu, el = _parse_fiche_epoch(f['date'])
+        for e in (eu, el):
+            if e and abs(e - start_epoch) <= 150:
+                candidates.append((abs(e - start_epoch), f))
+                break
+    if not candidates:
+        return None, None
+    import re as _re
+    def extrait(fiche):
+        m = _re.search(r'«\s*(.+?)\s*»', fiche, _re.S)
+        if not m:
+            m = _re.search(r"'(.{15,250}?)'", fiche)
+        if not m:
+            return None
+        txt = m.group(1).strip()
+        low = txt.lower()
+        # junk whisper connu : sous-titrage, boucles, paraphes en capitales
+        if ('sous-titrage' in low or 'amara' in low
+                or (len(txt) > 30 and sum(1 for c in txt if c.isupper()) / len(txt) > 0.6)):
+            return None
+        return txt
+    candidates.sort(key=lambda x: x[0])
+    for _dt, f in candidates:
+        txt = extrait(f['text']) if extract else None
+        if txt:
+            return f['text'], txt
+    return candidates[0][1]['text'], None
+
+
+def http_event_start(event_id):
+    """start_time d'un event Frigate (petit cache 60 s pour éviter le spam API)."""
+    global _EVT_START
+    try:
+        c = _EVT_START
+        now = time.time()
+        if now - c.get('ts', 0) < 60 and event_id in c.get('vals', {}):
+            return c['vals'][event_id]
+        req = urllib.request.Request(f"{FRIGATE_API}/api/events/{event_id}",
+                                     headers={"x-api-key": API_KEY})
+        e = json.loads(urllib.request.urlopen(req, timeout=15).read())
+        st = e.get('start_time')
+        c.setdefault('vals', {})[event_id] = st
+        c['ts'] = now
+        return st
+    except Exception as ex:
+        print(f"[voix] event_start KO: {str(ex)[:70]}", file=sys.stderr)
+        return None
+
+
+_EVT_START = {"ts": 0, "vals": {}}
+
+
 def transcrire(event_id, s=None, e=None):
-    """Whisper large-v3 dans le conteneur (cache .txt, par plage optionnelle)."""
+    """Ordre : cache .txt → fiche Hindsight (rapprochement horaire) → whisper
+    large-v3 dans le conteneur (résultat remis en cache)."""
     suffix = f"_{s}_{e}" if (s is not None and e is not None) else ""
     cache = os.path.join(WAV_DIR, event_id.replace('/', '_') + suffix + ".txt")
     if os.path.exists(cache):
         return open(cache).read().strip()
+    # hors transcription par segment : tenter Hindsight d'abord (gratuit, instantané)
+    if s is None and e is None:
+        try:
+            st = http_event_start(event_id)
+            if st:
+                fiche, txt = hinds_match(st)
+                if txt:
+                    open(cache, 'w').write(txt)
+                    return txt
+        except Exception as ex:
+            print(f"[voix] hindsight match KO: {str(ex)[:80]}", file=sys.stderr)
     wp = wav_path(event_id)
     if not wp:
         return None
