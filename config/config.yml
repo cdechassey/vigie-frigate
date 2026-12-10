@@ -51,10 +51,7 @@ cameras:
       inputs:
         - path:
             rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.104:554/h264Preview_01_sub
-          roles: [detect]  # l'enregistrement passe sur le main 4K
-        - path:
-            rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.104:554/h265Preview_01_main
-          roles: [record, audio]  # 4K H.265 : clips haute qualité + audio (une seule connexion)
+          roles: [detect, record, audio]  # UNE seule connexion légère (le sub porte vidéo+audio) : les mains 4K asphyxient le SoC et le WiFi
           input_args:
             - -rtsp_transport
             - tcp
@@ -79,8 +76,8 @@ cameras:
     ffmpeg:
       inputs:
         - path:
-            rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.104:554/h264Preview_02_main
-          roles: [detect, record]  # 1080p H.264 : LPR et IA sur 2,25× plus de pixels que le sub
+            rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.104:554/h264Preview_02_sub
+          roles: [detect]  # retour au sub : le téléobjectif 1080p sature la caméra (timeouts observés)
     detect:
       width: 1280
       height: 720
@@ -130,19 +127,14 @@ cameras:
       inputs:
         - path:
             rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.106:554/h265Preview_01_main
-          roles: [detect, record]
-        - path:
-            rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.106:554/h265Preview_01_main
-          roles: [audio]
-          input_args:
+          roles: [detect, record]  # une seule connexion : ce SoC ne supporte qu'un flux lourd
+          input_args:  # timestamps AAC cassés : sans ça le muxer meurt et la caméra décroche
             - -rtsp_transport
             - tcp
             - -use_wallclock_as_timestamps
             - "1"
             - -fflags
             - +genpts+discardcorrupt
-    audio:
-      enabled: true
     detect:
       width: 1280
       height: 720
