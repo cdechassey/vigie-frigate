@@ -7,6 +7,7 @@ consolide les profils d'empreintes (voix_intel.py) utilisés par frigate-alerts.
 """
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.request
@@ -18,6 +19,7 @@ import voix_intel
 PORT = 8890
 FRIGATE_API = "http://127.0.0.1:5000"
 WAV_DIR = "/home/cyril/frigate/media/voix"
+HOME2 = "/home/cyril"
 envd = {}
 for line in open('/home/cyril/frigate/.env'):
     if '=' in line and not line.strip().startswith('#'):
@@ -52,7 +54,7 @@ button.gris{background:#555}
 .stat{background:#1c1c1e;border-radius:8px;padding:8px 14px;font-size:.9em}
 .segtext{color:#aaa;font-size:.82em;font-style:italic}
 </style></head><body>
-<h1>🎙️ Étiquetage des voix</h1>
+<h1>🎙️ Étiquetage des voix — <a href="/historique" style="color:#9cf">📜 Historique</a></h1>
 <p class="meta">Chaque extrait est découpé en segments de parole, regroupés par voix (couleurs).
 Clique un segment pour l'écouter seul + voir ce qui y est dit. Nomme chaque voix → les profils
 se consolident et les alertes identifieront les locuteurs.</p>
@@ -235,6 +237,85 @@ def transcrire(event_id, s=None, e=None):
     return txt or None
 
 
+PAGE_HIST = """<!doctype html><html lang="fr"><head><meta charset="utf-8">
+<title>Historique — Vigie</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{font-family:system-ui,sans-serif;max-width:880px;margin:0 auto;padding:16px;background:#111;color:#eee}
+h1{font-size:1.3em} h2{font-size:1.05em;margin-top:28px;color:#9cf}
+input{padding:8px 12px;border-radius:6px;border:1px solid #444;background:#2a2a2c;color:#eee;font-size:1em;width:60%}
+.ligne{background:#1c1c1e;border-radius:8px;padding:8px 12px;margin:6px 0;font-size:.9em}
+.h{color:#888;font-size:.8em;font-family:monospace}
+.cam{color:#9cf;font-weight:600}
+button{padding:5px 10px;border-radius:6px;border:0;background:#555;color:#fff;cursor:pointer;font-size:.85em}
+.trans{font-style:italic;color:#ccc}
+.jour{color:#f8c44c;font-weight:700;margin:18px 0 6px;font-size:.95em}
+.vide{color:#888;font-style:italic}
+audio{width:100%;margin:4px 0}
+</style></head><body>
+<h1>📜 Historique — <a href="/" style="color:#9cf">🎙️ Étiquetage</a></h1>
+<input id="q" placeholder="filtre : mot, caméra, label…" oninput="filtre()">
+<h2>Notifications envoyées</h2><div id="notifs"><span class="vide">chargement…</span></div>
+<h2>Extraits de parole</h2><div id="speech"><span class="vide">chargement…</span></div>
+<script>
+async function j(u){ return (await fetch(u)).json(); }
+function esc(s){ return (s||'').replace(/</g,'&lt;'); }
+async function charger(){
+  const notifs = await j('/notiflog');
+  let html = ''; let jour = '';
+  for(const n of notifs){
+    const j2 = n.h.slice(0,5);
+    if(j2 !== jour){ jour = j2; html += `<div class="jour">${n.h.slice(8,10)}/${n.h.slice(5,7)}</div>`; }
+    html += `<div class="ligne" data-q="${esc(n.txt.toLowerCase())}">
+      <div class="h">${n.h.slice(11,16)} <span class="cam">[${esc(n.cam)}]</span></div>${esc(n.txt)}</div>`;
+  }
+  document.getElementById('notifs').innerHTML = html || '<span class="vide">aucune notification enregistrée</span>';
+  const evs = await j('/events?limit=300');
+  document.getElementById('speech').innerHTML = evs.length ? evs.map(e =>
+    `<div class="ligne" data-q="${esc((e.cam_nom+' '+e.h).toLowerCase())}">
+      <div class="h">${e.h} <span class="cam">[${esc(e.cam_nom)}]</span> score ${e.score}%</div>
+      <audio controls preload="none" src="/audio/${e.id}" style="max-width:420px"></audio>
+      <button onclick="trans('${e.id}', this)">💬 Transcrire</button>
+      <div class="trans" id="t${e.id}"></div></div>`).join('')
+    : '<span class="vide">aucun extrait</span>';
+}
+async function trans(id, btn){
+  const el = document.getElementById('t'+id); el.textContent = '…';
+  const r = await j('/transcrit/'+id);
+  el.textContent = r.txt ? '« '+r.txt+' »' : '(pas de parole intelligible)';
+}
+function filtre(){
+  const q = document.getElementById('q').value.toLowerCase();
+  document.querySelectorAll('.ligne').forEach(el =>
+    el.style.display = (!q || (el.dataset.q||'').includes(q)) ? '' : 'none');
+}
+charger();
+</script></body></html>"""
+
+
+def parse_notiflog():
+    """Parse alerts.log → [{h, cam, txt}] chronologique (les messages multi-lignes
+    sont regroupés)."""
+    out = []
+    try:
+        with open(os.path.join(HOME2, "frigate", "alerts.log")) as f:
+            cur = None
+            for line in f:
+                if re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} ", line):
+                    if cur:
+                        out.append(cur)
+                    h, reste = line[:19], line[20:]
+                    cam = reste[1:reste.index("]")] if "]" in reste else "?"
+                    txt = reste[reste.index("]") + 1:].strip()
+                    cur = {"h": h, "cam": cam, "txt": txt}
+                elif cur and line.strip():
+                    cur["txt"] += "\n" + line.rstrip()
+            if cur:
+                out.append(cur)
+    except FileNotFoundError:
+        pass
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode()
@@ -257,6 +338,15 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif path == '/historique':
+            body = PAGE_HIST.encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == '/notiflog':
+            self._json(parse_notiflog())
         elif path == '/events':
             self._json(frigate_speech_events())
         elif path == '/labels':
