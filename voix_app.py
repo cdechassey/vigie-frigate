@@ -158,11 +158,25 @@ def frigate_speech_events():
         pass
     out = []
     for e in sorted(evs, key=lambda x: x['start_time'], reverse=True):
-        out.append({"id": e['id'],
+        eid = e['id']
+        # transcription déjà connue ? cache local d'abord, puis fiche Hindsight
+        txt = None
+        cache = os.path.join(WAV_DIR, eid.replace('/', '_') + ".txt")
+        if os.path.exists(cache):
+            txt = open(cache).read().strip() or None
+        else:
+            try:
+                _fiche, txt = hinds_match(e['start_time'])
+                if txt:
+                    open(cache, 'w').write(txt)
+            except Exception:
+                pass
+        out.append({"id": eid,
                     "h": time.strftime('%d/%m %H:%M', time.localtime(e['start_time'])),
                     "cam": e['camera'],
                     "cam_nom": (lieux.get(e['camera'], {}) or {}).get('nom', e['camera']),
-                    "score": int((e.get('data') or {}).get('score', 0) * 100)})
+                    "score": int((e.get('data') or {}).get('score', 0) * 100),
+                    "txt": txt})
     return out
 
 
@@ -396,12 +410,15 @@ async function charger(){
   }
   document.getElementById('notifs').innerHTML = html || '<span class="vide">aucune notification enregistrée</span>';
   const evs = await j('/events?limit=300');
-  document.getElementById('speech').innerHTML = evs.length ? evs.map(e =>
-    `<div class="ligne" data-q="${esc((e.cam_nom+' '+e.h).toLowerCase())}">
+  document.getElementById('speech').innerHTML = evs.length ? evs.map(e => {
+    const q = esc((e.cam_nom+' '+e.h+' '+(e.txt||'')).toLowerCase());
+    const tr = e.txt ? `<div class="trans" id="t${e.id}">« ${esc(e.txt)} »</div>`
+      : `<div class="trans" id="t${e.id}"></div>
+         <button onclick="trans('${e.id}', this)">💬 Transcrire</button>`;
+    return `<div class="ligne" data-q="${q}">
       <div class="h">${e.h} <span class="cam">[${esc(e.cam_nom)}]</span> score ${e.score}%</div>
       <audio controls preload="none" src="/audio/${e.id}" style="max-width:420px"></audio>
-      <button onclick="trans('${e.id}', this)">💬 Transcrire</button>
-      <div class="trans" id="t${e.id}"></div></div>`).join('')
+      ${tr}</div>`; }).join('')
     : '<span class="vide">aucun extrait</span>';
 }
 async function trans(id, btn){
