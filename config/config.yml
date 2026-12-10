@@ -96,10 +96,7 @@ cameras:
       inputs:
         - path:
             rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.150:554/h264Preview_01_sub
-          roles: [detect, record]
-        - path:
-            rtsp://{FRIGATE_RTSP_USER}:{FRIGATE_RTSP_PASSWORD}@192.168.0.150:554/h265Preview_01_main
-          roles: [audio]
+          roles: [detect, record, audio]  # UNE seule connexion (le sub porte vidéo+audio) : 2 connexions = corruption des deux
           input_args:
             - -rtsp_transport
             - tcp
