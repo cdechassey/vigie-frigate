@@ -871,7 +871,7 @@ def process_once():
         if not ev.get("end_time"):
             continue  # en cours : on le retraitera quand il sera terminé
         state["last_ts"] = max(state["last_ts"], ts)
-        if ev.get("has_snapshot") is False:
+        if ev.get("has_snapshot") is False and ev.get("label") != "speech":
             # Pas de snapshot (redémarrage Frigate, échec capture) : on ne perd
             # PAS les person/car — alerte légère sans photo, comme sous-seuil.
             if ev.get("label") in ("person", "car"):
@@ -905,6 +905,24 @@ def process_once():
             audit_trail(ev, "ignore_label")
             continue
         cam = ev["camera"]
+        # 🔊 Conversations : TOUJOURS notifiées + transcrites, jamais en pause,
+        # jamais en digest, jamais ignorées (heures calmes / sans snapshot) —
+        # une parole près des caméras mérite une lecture immédiate.
+        if label == "speech":
+            built = build_brief(ev, settings, env, load_lieux(), prefix="", state=state)
+            brief, photo_son, fiche, meta = built
+            msg_id, err = telegram_send(env, brief, photo_son, silent=False)
+            if err:
+                audit_trail(ev, "echec_envoi")
+                queue_unsent(env, brief, photo_bytes=photo_son)
+            else:
+                audit_trail(ev, "alerte")
+                hindsight_store(env, fiche, cam, "speech", meta["score"])
+                last_sent[cam] = time.time()
+                with open(os.path.join(HOME, "frigate", "alerts.log"), "a") as lf:
+                    lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{cam}] {brief}\n")
+                print(f"[alerts] envoyé (speech): {brief.splitlines()[0][:90]}")
+            continue
         if in_quiet_hours(settings.get("heures_calme")):
             audit_trail(ev, "ignore_heures_calme")
             continue
@@ -922,10 +940,15 @@ def process_once():
             state.setdefault("pending", {}).setdefault(cam, []).append(
                 {"label": label, "score": round(ev.get("data", {}).get("score", 0), 2),
                  "h": time.strftime("%H:%M", time.localtime(ts)), "t": time.time()})
+            # trace : l'event est couvert par un digest → le watchdog ne doit
+            # PAS le compter comme « non notifié »
+            audit_trail(ev, "digest_pause")
             continue
-        # Flush du digest si ≥ 2 événements regroupés pendant la pause
+        # Flush du digest : TOUT ce qui s'est accumulé pendant la pause (≥ 1).
+        # Avant : si < 2, les events étaient JETÉS sans notification ni audit
+        # → source des 🚨 watchdog « non notifié ».
         pending = state.get("pending", {}).pop(cam, [])
-        if len(pending) >= 2:
+        if pending:
             from collections import Counter
             from frigate_alerts_helpers import cam_names
             noms = cam_names()
