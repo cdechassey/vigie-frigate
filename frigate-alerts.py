@@ -14,6 +14,9 @@ import base64
 import subprocess
 import tempfile
 import urllib.request
+import contextlib
+
+_NOLOCK = contextlib.nullcontext()
 
 import yaml  # noqa: PyYAML présent sur le système
 
@@ -377,6 +380,19 @@ def transcribe_speech(event_id, timeout=90):
         os.unlink(src)
         if p.returncode != 0 or not os.path.exists(wav) or os.path.getsize(wav) < 2000:
             return None
+        # ⚡ Voie rapide : daemon résident (modèle déjà chargé) → ~2-5 s au lieu
+        # de 30-60 s (chargement faster-whisper à chaque docker exec).
+        try:
+            req = urllib.request.Request(
+                "http://127.0.0.1:8124/transcribe",
+                data=json.dumps({"wav": wav, "language": "fr"}).encode(),
+                headers={"Content-Type": "application/json"})
+            rep = json.loads(urllib.request.urlopen(req, timeout=timeout).read())
+            os.unlink(wav)
+            txt = rep.get("text", "").strip()
+            return txt or None
+        except Exception:
+            pass  # daemon absent → fallback docker exec (lent mais fonctionnel)
         code = ("import sys, io\n"
                 "from faster_whisper import WhisperModel\n"
                 "m = WhisperModel('large-v3', device='cpu', compute_type='int8', "
@@ -416,8 +432,11 @@ def fetch_clip(cam, event_id):
         return None
 
 
-def wait_plate_or_face(cam, event_id, want_plate, want_face, tries=6):
-    """LPR/face arrivent quelques secondes après l'événement — on attend un peu."""
+def wait_plate_or_face(cam, event_id, want_plate, want_face, tries=4):
+    """LPR/face arrivent quelques secondes après l'événement — on attend un peu.
+    Perf : 4 essais × 1,2 s (≈ 5 s max) au lieu de 6 × 2,5 s (15 s) — la
+    sub_label arrive dans les 3 s dans le cas favorable, au-delà on perdait
+    du temps sur CHAQUE person/car sans plaque/visage."""
     ev = None
     for _ in range(tries):
         try:
@@ -432,7 +451,7 @@ def wait_plate_or_face(cam, event_id, want_plate, want_face, tries=6):
         face_seen = any(isinstance(s, str) and not plate_seen for s in subs) and label_is_person(data)
         if (not want_plate or plate_seen) and (not want_face or face_seen):
             break
-        time.sleep(2.5)
+        time.sleep(1.2)
     return ev or {}
 
 
@@ -654,32 +673,36 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
     else:
         cle = f"label:{label}"
         fenetre = {"person": 300, "car": 900, "cat": 300, "dog": 300}.get(label, 180)
-    situations = (state or {}).setdefault("situations", {})
-    for k in [k for k, s in situations.items() if now - s["t_last"] > 1800]:
-        del situations[k]
-    prec = situations.get(cle)
-    continuation = bool(prec and now - prec["t_last"] <= fenetre)
-    if continuation:
-        prec["n"] += 1
-        prec["t_last"] = now
-        if cam not in prec["cams"]:
-            prec["cams"].append(cam)
-        n, cams_vue = prec["n"], prec["cams"]
-        premiere = situations[cle].get("debut")
-        duree = time.strftime("%Hh%M", time.localtime(prec["t_last"]))
-        qui = face or plate or OBJ_FR.get(label, label)
-        brief = (f"↳ {emoji} Même {OBJ_FR.get(label, 'sujet')} : {qui} — {nom} "
-                 f"à {duree} ({n}ᵉ vue : {', '.join(cams_vue[-3:])})")
-        fiche = (f"Surveillance {nom} le {time.strftime('%d/%m/%Y à %Hh%M', time.localtime(now))} "
-                 f"— suite de situation {cle} (vue n°{n}, caméras {', '.join(cams_vue)}). "
-                 f"Objet {quoi} à {int(score*100)} %. Pas de nouvelle description : "
-                 f"même sujet déjà décrit à {premiere}.")
-        meta = {"nouveaute": None, "face": face, "plate": plate, "cam": cam,
-                "label": label, "score": score, "start_time": now,
-                "continuation": True, "cle": cle}
-        return brief, None, fiche, meta
-    situations[cle] = {"n": 1, "t_last": now, "cams": [cam],
-                       "debut": time.strftime("%Hh%M", time.localtime(now))}
+    _lk = (state or {}).get("_lock")
+    with (_lk if _lk is not None else _NOLOCK):
+        situations = (state or {}).setdefault("situations", {})
+        for k in [k for k, s in situations.items() if now - s["t_last"] > 1800]:
+            del situations[k]
+        prec = situations.get(cle)
+        prec = (prec["n"], prec["t_last"], list(prec["cams"]), prec.get("debut")) \
+            if prec else None
+        continuation = prec and now - prec[1] <= fenetre
+        if continuation:
+            n, t_last, cams_list, premiere = prec
+            situations[cle]["n"] = n + 1
+            situations[cle]["t_last"] = now
+            if cam not in situations[cle]["cams"]:
+                situations[cle]["cams"].append(cam)
+            n, cams_vue = n + 1, situations[cle]["cams"]
+            duree = time.strftime("%Hh%M", time.localtime(t_last))
+            qui = face or plate or OBJ_FR.get(label, label)
+            brief = (f"↳ {emoji} Même {OBJ_FR.get(label, 'sujet')} : {qui} — {nom} "
+                     f"à {duree} ({n}ᵉ vue : {', '.join(cams_vue[-3:])})")
+            fiche = (f"Surveillance {nom} le {time.strftime('%d/%m/%Y à %Hh%M', time.localtime(now))} "
+                     f"— suite de situation {cle} (vue n°{n}, caméras {', '.join(cams_vue)}). "
+                     f"Objet {quoi} à {int(score*100)} %. Pas de nouvelle description : "
+                     f"même sujet déjà décrit à {premiere}.")
+            meta = {"nouveaute": None, "face": face, "plate": plate, "cam": cam,
+                    "label": label, "score": score, "start_time": now,
+                    "continuation": True, "cle": cle}
+            return brief, None, fiche, meta
+        situations[cle] = {"n": 1, "t_last": now, "cams": [cam],
+                           "debut": time.strftime("%Hh%M", time.localtime(now))}
 
     photo = fetch_snapshot(cam, ev["id"]) if settings.get("photo", True) else None
     desc = None
@@ -863,14 +886,8 @@ def process_once():
         _m3, _e3 = telegram_send(env, dig, silent=True)
         if not _e3:
             last_sent[_cam] = now_tick
-    for ev in events:
+    def _traiter(ev):
         ts = ev.get("start_time", 0)
-        # ⚠️ FIX RACE : un event « en cours » ne doit PAS avancer le curseur.
-        # Avant : last_ts avançait puis on skippait → l'event n'était JAMAIS
-        # retraité (after=last_ts l'excluait) → pertes silencieuses d'events.
-        if not ev.get("end_time"):
-            continue  # en cours : on le retraitera quand il sera terminé
-        state["last_ts"] = max(state["last_ts"], ts)
         if ev.get("has_snapshot") is False and ev.get("label") != "speech":
             # Pas de snapshot (redémarrage Frigate, échec capture) : on ne perd
             # PAS les person/car — alerte légère sans photo, comme sous-seuil.
@@ -896,14 +913,14 @@ def process_once():
                                     (ev.get("data") or {}).get("score", 0))
                     last_sent[ev["camera"]] = time.time()
                     print(f"[alerts] envoyé (sans photo): {brief[:90]}")
-                continue
+                return
             audit_trail(ev, "ignore_sans_snapshot")
-            continue
+            return
         label = ev.get("label")
         objets = settings.get("objets") or []
         if label not in objets and objets not in ("all", ["all"], None):
             audit_trail(ev, "ignore_label")
-            continue
+            return
         cam = ev["camera"]
         # 🔊 Conversations : TOUJOURS notifiées + transcrites, jamais en pause,
         # jamais en digest, jamais ignorées (heures calmes / sans snapshot) —
@@ -922,10 +939,10 @@ def process_once():
                 with open(os.path.join(HOME, "frigate", "alerts.log"), "a") as lf:
                     lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{cam}] {brief}\n")
                 print(f"[alerts] envoyé (speech): {brief.splitlines()[0][:90]}")
-            continue
+            return
         if in_quiet_hours(settings.get("heures_calme")):
             audit_trail(ev, "ignore_heures_calme")
-            continue
+            return
         # Garde du poulailler : la nuit, alertes prédateur avec pause courte + préfixe
         prefix, pause = "", settings.get("temps_pause", 60)
         pou = settings.get("poulailler") or {}
@@ -943,7 +960,7 @@ def process_once():
             # trace : l'event est couvert par un digest → le watchdog ne doit
             # PAS le compter comme « non notifié »
             audit_trail(ev, "digest_pause")
-            continue
+            return
         # Flush du digest : TOUT ce qui s'est accumulé pendant la pause (≥ 1).
         # Avant : si < 2, les events étaient JETÉS sans notification ni audit
         # → source des 🚨 watchdog « non notifié ».
@@ -965,7 +982,7 @@ def process_once():
                     lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{cam}] {dig}\n")
         built = build_brief(ev, settings, env, load_lieux(), prefix=prefix, state=state)
         if not built:
-            continue
+            return
         brief, photo, fiche, meta = built
 
         # Continuation : même sujet déjà décrit → une ligne silencieuse, pas de média
@@ -980,7 +997,7 @@ def process_once():
             else:
                 audit_trail(ev, "echec_envoi")
                 queue_unsent(env, brief)
-            continue
+            return
 
         # Filtre anti-bruit nocturne : insectes / araignées sur la lentille (faux positifs IR)
         if label in ("person", "car"):
@@ -993,7 +1010,7 @@ def process_once():
                 print("[alerts] filtré: artefact lentille (insecte/poussière)")
                 audit_trail(ev, "ignore_artefact")
                 last_sent[cam] = now
-                continue
+                return
 
         # Niveaux : SONORE seulement pour ce qui compte, sinon silencieux
         nv = settings.get("niveaux") or {}
@@ -1039,6 +1056,30 @@ def process_once():
             print(f"[alerts] envoyé: {brief.splitlines()[0][:90]}")
             with open(os.path.join(HOME, "frigate", "alerts.log"), "a") as lf:
                 lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{cam}] {brief}\n")
+    from concurrent.futures import ThreadPoolExecutor
+    import threading as _th
+    a_traiter = []
+    for ev in events:
+        if not ev.get("end_time"):
+            continue  # en cours : retraité au prochain tick
+        state["last_ts"] = max(state["last_ts"], ev.get("start_time", 0))
+        a_traiter.append(ev)
+    if a_traiter:
+        # ⚡ Parallélisation : chaque event est traité en thread (pipeline
+        # IO-bound : snapshot, IA, Telegram). Les rafales ne s'entassent plus.
+        state.setdefault("_lock", _th.Lock())
+        def _traiter_safe(e):
+            try:
+                _traiter(e)
+            except Exception as ex:
+                print(f"[alerts] event {e.get('id')} KO: {str(ex)[:120]}",
+                      file=sys.stderr)
+                try:
+                    audit_trail(e, "echec_traitement")
+                except Exception:
+                    pass
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(_traiter_safe, a_traiter))
         state["last_sent"] = last_sent
         save_state(state)
     else:

@@ -358,6 +358,19 @@ def transcrire(event_id, s=None, e=None):
         src = cut
     else:
         src = wp
+    # ⚡ Voie rapide : daemon résident frigate-whisperd (modèle préchargé)
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:8124/transcribe",
+            data=json.dumps({"wav": src, "language": "fr"}).encode(),
+            headers={"Content-Type": "application/json"})
+        rep = json.loads(urllib.request.urlopen(req, timeout=180).read())
+        txt = (rep.get("text") or "").strip()
+        if txt:
+            open(cache, 'w').write(txt)
+        return txt or None
+    except Exception:
+        pass  # daemon KO → fallback docker exec (lent)
     code = ("import sys, tempfile, os\n"
             "from faster_whisper import WhisperModel\n"
             "m = WhisperModel('large-v3', device='cpu', compute_type='int8', "
