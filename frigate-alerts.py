@@ -15,8 +15,10 @@ import subprocess
 import tempfile
 import urllib.request
 import contextlib
+import threading
 
 _NOLOCK = contextlib.nullcontext()
+_EV_LOCK = threading.Lock()  # protège la dédup situations entre workers (hors state)
 
 import yaml  # noqa: PyYAML présent sur le système
 
@@ -167,7 +169,7 @@ def telegram_send(env, text, photo_bytes=None, video_bytes=None, silent=False):
     return resp["result"].get("message_id"), None
 
 
-def ai_describe(env, snapshot_bytes, detail, plate, face, cam, plan, label=None):
+def ai_describe(env, snapshot_bytes, detail, plate, face, cam, plan, label=None, mode="full"):
     if not snapshot_bytes:
         return None
     if detail == "concis":
@@ -205,11 +207,19 @@ def ai_describe(env, snapshot_bytes, detail, plate, face, cam, plan, label=None)
         "\nIMPORTANT — continuité : si le sujet est manifestement déjà connu (personne "
         "régulière, véhicule habituellement présent), dis-le (« la même personne », "
         "« le véhicule habituel ») plutôt qu'une description d'identité complète.\n")
-    prompt = (
-        "Tu surveilles en direct une propriété privée pour son propriétaire. "
-        + (f"Plan des lieux :\n{plan}\n" if plan else "")
-        + ctx_mem + continuite
-        + (
+    if mode == "action":
+        # ⚡ Mode rapide (~1-2 s) : l'alerte Telegram part avec cette phrase,
+        # la description exhaustive est générée en tâche de fond pour Hindsight.
+        task_ia = (
+            "Réponds UNIQUEMENT avec la ligne ACTION suivante, sans aucune autre section :\n"
+            "ACTION: une seule phrase en français, max 25 mots, style factuel et direct, "
+            "sans préambule, sans titre : QUI ou QUOI (avec apparence notable : vêtements, "
+            "couleurs, type, marque du véhicule), QU'IL FAIT (action en cours), et OÙ ÇA VA "
+            "ou d'où ça vient si visible (portail, porte, carport, atelier, poulailler, cour). "
+            "Si c'est manifestement un livreur / un visiteur / un passant, dis-le."
+        )
+    elif detail == "detaille":
+        task_ia = (
             "Réponds EXACTEMENT en deux sections séparées, dans cet ordre, avec ces marqueurs :\n"
             "ACTION: (une seule phrase, max 25 mots, français) — QUI ou QUOI + ce qu'il fait "
             "maintenant + où il va, et l'action requise s'il y en a une (livreur à la porte, "
@@ -231,14 +241,19 @@ def ai_describe(env, snapshot_bytes, detail, plate, face, cam, plan, label=None)
             "son action ou état précis (mouvement, direction, posture) ; "
             "et tout détail notable (comportement suspect, angle de vue, lumière). "
             "Termine par une phrase globale sur la scène (météo, absence/présence de mouvement)."
-            if detail == "detaille"
-            else "ACTION: une seule phrase en français, "
+        )
+    else:
+        task_ia = ("ACTION: une seule phrase en français, "
             f"max {max_words} mots, style factuel et direct, sans préambule : "
             "QUI ou QUOI (avec apparence notable : vêtements, couleurs, type, marque du véhicule), "
             "QU'IL FAIT (action en cours), et OÙ ÇA VA ou d'où ça vient si visible "
             "(portail, porte d'entrée, carport, atelier, poulailler, cour). "
-            "Si c'est manifestement un livreur / un visiteur / un passant, dis-le."
-        ) + ctx
+            "Si c'est manifestement un livreur / un visiteur / un passant, dis-le.")
+    prompt = (
+        "Tu surveilles en direct une propriété privée pour son propriétaire. "
+        + (f"Plan des lieux :\n{plan}\n" if plan else "")
+        + ctx_mem + continuite
+        + task_ia + ctx
     )
     b64 = base64.b64encode(snapshot_bytes).decode()
     content = [
@@ -246,10 +261,11 @@ def ai_describe(env, snapshot_bytes, detail, plate, face, cam, plan, label=None)
         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
     ]
     # Bonsai en priorité (100 % local, images privées), OpenRouter en secours
+    max_bonsai = 90 if mode == "action" else 3000
     backends = [
         ("http://127.0.0.1:8080/v1/chat/completions",
          env.get("HERMES_PROVIDER_BONSAI_7DD7122A_API_KEY", ""),
-         "bonsai-2.5-27b-uncensored-super", 3000),
+         "bonsai-2.5-27b-uncensored-super", max_bonsai),
         ("https://openrouter.ai/api/v1/chat/completions",
          env.get("OPENROUTER_API_KEY", ""),
          "google/gemini-2.5-flash-lite", 300 if detail == "detaille" else 120),
@@ -263,13 +279,23 @@ def ai_describe(env, snapshot_bytes, detail, plate, face, cam, plan, label=None)
             "messages": [{"role": "user", "content": content}],
             "max_tokens": max_toks,
         }
+        if "127.0.0.1:8080" in url:
+            # ⚡ Bonsai (llama.cpp) : thinking DÉSACTIVÉ. Le modèle dépensait
+            # 300-1500 tokens de reasoning AVANT de répondre (44 s → 5 s en
+            # mode full ; en mode action il épuisait les 90 tokens en pensée
+            # et content restait VIDE). Gemini (OpenRouter) : ne rien ajouter.
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         req = urllib.request.Request(
             url, data=json.dumps(payload).encode(), method="POST",
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
                 resp = json.loads(r.read())
-            text = resp["choices"][0]["message"]["content"].strip()
+            text = resp["choices"][0]["message"].get("content") or ""
+            if isinstance(text, list):  # format parts [{type: text, text: ...}]
+                text = " ".join(c.get("text", "") for c in text
+                                if isinstance(c, dict))
+            text = text.strip()
             if text:
                 return text
         except Exception as e:
@@ -673,8 +699,7 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
     else:
         cle = f"label:{label}"
         fenetre = {"person": 300, "car": 900, "cat": 300, "dog": 300}.get(label, 180)
-    _lk = (state or {}).get("_lock")
-    with (_lk if _lk is not None else _NOLOCK):
+    with _EV_LOCK:  # dédup situations thread-safe (Lock module, JAMAIS dans state)
         situations = (state or {}).setdefault("situations", {})
         for k in [k for k, s in situations.items() if now - s["t_last"] > 1800]:
             del situations[k]
@@ -705,22 +730,23 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
                            "debut": time.strftime("%Hh%M", time.localtime(now))}
 
     photo = fetch_snapshot(cam, ev["id"]) if settings.get("photo", True) else None
-    desc = None
+    # ⚡ ACTION-FIRST : l'alerte ne doit PAS attendre les 45 s de description
+    # exhaustive. Phrase d'action rapide (~1-2 s) pour Telegram ; la description
+    # détaillée part en tâche de fond vers Hindsight (_enrichissement_fond).
+    action, details, desc = None, None, None
     if settings.get("description_ia", True) and photo:
-        desc = ai_describe(env, photo, detail, plate, face, cam,
-                           plan_texte(lieux, cam), label=label)
+        action = ai_describe(env, photo, detail, plate, face, cam,
+                             plan_texte(lieux, cam), label=label, mode="action")
 
-    # Détection de nouveauté : véhicule jamais vu → 🆕 + apprentissage auto
+    # Détection de nouveauté : véhicule jamais vu → 🆕 (l'apprentissage complet
+    # se fera en tâche de fond avec la description détaillée)
     nouveaute = None
-    if desc and label == "car":
+    if action and label == "car":
         try:
-            from frigate_intel import classify_known, learn_object
-            est_nouveau, info = classify_known(desc, "vehicules")
+            from frigate_intel import classify_known
+            est_nouveau, info = classify_known(action, "vehicules")
             if est_nouveau is True:
                 nouveaute = info
-                learn_object(info, "vehicules")
-            elif est_nouveau is None:
-                nouveaute = None
         except Exception as e:
             print(f"[alerts] nouveauté KO: {str(e)[:60]}", file=sys.stderr)
 
@@ -733,7 +759,7 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
         elif face:
             q_hist = f"surveillance présence visage {face}"
         else:
-            q_hist = f"surveillance {OBJ_FR.get(label, label)} {nom} {(desc or '')[:100]}"
+            q_hist = f"surveillance {OBJ_FR.get(label, label)} {nom} {(action or '')[:100]}"
         occ = []
         for m in (hindsight_recall(q_hist, limit=6) or []):
             t = m.get("text", "") if isinstance(m, dict) else str(m)
@@ -751,16 +777,10 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
     except Exception as e:
         print(f"[alerts] historique KO: {str(e)[:60]}", file=sys.stderr)
 
-    # Brief : section ACTION ( courte, orientée action ) ; DETAILS → fiche Hindsight
-    action, details = desc, None
-    if desc and re.search(r"^\s*ACTION\s*:", desc, re.M | re.I):
-        m_act = re.search(r"ACTION\s*:\s*(.+?)(?=\n\s*DETAILS\s*:|\Z)", desc,
-                          re.M | re.I | re.S)
-        m_det = re.search(r"DETAILS\s*:\s*([\s\S]+)\Z", desc, re.M | re.I)
-        if m_act:
-            action = " ".join(m_act.group(1).split())
-        if m_det:
-            details = m_det.group(1).strip()
+    # Brief : la phrase d'action est déjà générée (mode rapide) — nettoyage léger
+    if action:
+        action = re.sub(r"^\s*ACTION\s*:\s*", "", action.strip(), flags=re.I)
+        action = " ".join(action.split("\n")[0].split())  # une seule ligne
     if action:
         body = action[0].upper() + action[1:]
     else:
@@ -774,21 +794,8 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
     brief = f"{emoji} {nom} — {body}"
     if historique:
         brief += f"\n{historique}"
-    # Profil statistique (ré-identification par similarité visuelle + attributs)
-    ligne_profil = None
-    try:
-        import importlib.util as _ilu
-        _spec = _ilu.spec_from_file_location(
-            "frigate_profils", f"{HOME}/frigate/frigate_profils.py")
-        _fp = _ilu.module_from_spec(_spec)
-        _spec.loader.exec_module(_fp)
-        ligne_profil, _ = _fp.maj(
-            ev.get("id"), label, cam, desc or "", plate, face,
-            api_key=env.get("FRIGATE_API_KEY"))
-    except Exception as e:
-        print(f"[alerts] profils KO: {str(e)[:60]}", file=sys.stderr)
-    if ligne_profil:
-        brief += f"\n{ligne_profil}"
+    # Profil statistique : en tâche de fond avec la description détaillée
+    # (la ligne de profil ira dans la fiche Hindsight complète)
     if prefix:
         brief = prefix + brief
     # Fiche Hindsight : en-tête structuré + description exhaustive par sujet/objet
@@ -803,11 +810,16 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
         fiche += f" Visage reconnu : {face}."
     if historique:
         fiche += f" {historique}."
-    if ligne_profil:
-        fiche += f" {ligne_profil}."
     if nouveaute:
         fiche += " Véhicule JAMAIS VU sur la propriété (première apparition)."
-    fiche += f"\n{details or desc}" if (details or desc) else "\nPas de description IA disponible."
+    fiche += f"\n{action}" if action else "\nPas de description IA disponible. (détails en fond)"
+    # ⚡ Tâche de fond : description exhaustive (~45 s) + profil + fiche complète
+    if settings.get("description_ia", True) and photo:
+        _bg = threading.Thread(
+            target=_enrichissement_fond, daemon=True, args=(
+                env, photo, detail, plate, face, cam, plan_texte(lieux, cam),
+                label, ev.get("id"), fiche, score), kwargs={})
+        _bg.start()
 
     # Présence famille : visage reconnu → mémoire + journal de présence (silencieux)
     if face:
@@ -831,6 +843,49 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
     meta = {"nouveaute": nouveaute, "face": face, "plate": plate, "cam": cam,
             "label": label, "score": score, "start_time": ev.get("start_time", 0)}
     return brief, photo, fiche, meta
+
+
+def _enrichissement_fond(env, photo, detail, plate, face, cam, plan, label,
+                         ev_id, fiche_sync, score):
+    """⚡ Tâche de fond (thread daemon) : description EXHAUSTIVE de l'image
+    (~45 s, max_tokens 3000), apprentissage du véhicule, profil visuel,
+    puis fiche complète dans Hindsight. L'alerte Telegram est déjà partie
+    avec la phrase d'action rapide — zéro attente utilisateur."""
+    try:
+        desc_full = ai_describe(env, photo, detail, plate, face, cam, plan,
+                                label=label, mode="full")
+        details = desc_full
+        if desc_full and re.search(r"^\s*DETAILS\s*:", desc_full, re.M | re.I):
+            m = re.search(r"DETAILS\s*:\s*([\s\S]+)\Z", desc_full, re.M | re.I)
+            details = m.group(1).strip() if m else desc_full
+        # apprentissage véhicule (description complète = meilleurs attributs)
+        if desc_full and label == "car":
+            try:
+                from frigate_intel import classify_known, learn_object
+                est, info = classify_known(desc_full, "vehicules")
+                if est is True:
+                    learn_object(info, "vehicules")
+            except Exception as e:
+                print(f"[alerts] apprentissage KO: {str(e)[:60]}", file=sys.stderr)
+        # profil visuel (ré-identification + attributs)
+        fiche = fiche_sync
+        try:
+            import importlib.util as _ilu
+            _spec = _ilu.spec_from_file_location(
+                "frigate_profils", f"{HOME}/frigate/frigate_profils.py")
+            _fp = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(_fp)
+            ligne_profil, _ = _fp.maj(ev_id, label, cam, desc_full or "", plate, face,
+                                      api_key=env.get("FRIGATE_API_KEY"))
+            if ligne_profil:
+                fiche += f" {ligne_profil}."
+        except Exception as e:
+            print(f"[alerts] profils (fond) KO: {str(e)[:60]}", file=sys.stderr)
+        if details:
+            fiche += f"\n{details}"
+        hindsight_store(env, fiche, cam, label, score)
+    except Exception as e:
+        print(f"[alerts] enrichissement fond KO: {str(e)[:80]}", file=sys.stderr)
 
 
 def hindsight_store(env, brief, cam, label, score):
@@ -980,6 +1035,22 @@ def process_once():
                 hindsight_store(env, dig, cam, "digest", 0)
                 with open(os.path.join(HOME, "frigate", "alerts.log"), "a") as lf:
                     lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{cam}] {dig}\n")
+        # ⚡ Préchargement du clip EN PARALLÈLE de l'IA (fetch + transcodage ≈ 10 s,
+        # indépendant de la description) — économise ~10 s sur chaque event avec clip
+        clip_th = None
+        _clip_box = {}
+
+        def _get_clip(_ev=ev, _cam=cam):
+            try:
+                _clip_box["clip"] = fetch_clip(_cam, _ev["id"])
+            except Exception as e:
+                print(f"[alerts] clip (fond) KO: {str(e)[:60]}", file=sys.stderr)
+
+        if (settings.get("clip") and ev.get("has_clip")
+                and label in ("person", "car", "cat", "dog")):
+            clip_th = threading.Thread(target=_get_clip, daemon=True)
+            clip_th.start()
+
         built = build_brief(ev, settings, env, load_lieux(), prefix=prefix, state=state)
         if not built:
             return
@@ -1025,9 +1096,12 @@ def process_once():
         if meta["face"]:
             sonore = False
 
-        clip = (fetch_clip(cam, ev["id"])
-                if settings.get("clip") and ev.get("has_clip")
-                and not meta.get("legere") else None)
+        clip = None
+        if clip_th is not None:
+            clip_th.join(timeout=90)
+            clip = _clip_box.get("clip")
+            if clip is None:  # pas prêt/échec → photo seule, on ne bloque pas
+                print("[alerts] clip non prêt à temps → envoi photo", file=sys.stderr)
         msg_id, err = telegram_send(env, brief, None if clip else photo,
                                     video_bytes=clip, silent=not sonore)
         if err:
@@ -1067,7 +1141,6 @@ def process_once():
     if a_traiter:
         # ⚡ Parallélisation : chaque event est traité en thread (pipeline
         # IO-bound : snapshot, IA, Telegram). Les rafales ne s'entassent plus.
-        state.setdefault("_lock", _th.Lock())
         def _traiter_safe(e):
             try:
                 _traiter(e)
