@@ -173,6 +173,29 @@ def maj(ev_id, label, cam, desc, plate, face, api_key=None, now=None):
     return ligne, profil
 
 
+def enrich(ev_id, attrs, api_key=None):
+    """⚡ Caractérisation fine : fusionne les attributs CLIP dans le profil
+    (vote majoritaire multi-vues). attrs = dict {attribut: valeur ou None}.
+    Retourne le consensus courant ou None."""
+    d = _charger()
+    pid = d["event_map"].get(ev_id)
+    if not pid:
+        return None
+    profil = next((p for p in d["profiles"] if p["id"] == pid), None)
+    if not profil:
+        return None
+    votes = profil.setdefault("attributs_votes", {})
+    for k, v in (attrs or {}).items():
+        if not v:
+            continue
+        votes.setdefault(k, {})
+        votes[k][v] = votes[k].get(v, 0) + 1
+    profil["attributs"] = {k: max(v.items(), key=lambda x: x[1])[0]
+                           for k, v in votes.items()}
+    _sauver(d)
+    return profil["attributs"]
+
+
 if __name__ == "__main__":
     import sys
     d = _charger()

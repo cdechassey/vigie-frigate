@@ -863,6 +863,22 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
     brief = f"{emoji} {nom} — {body}"
     if details:
         brief += f"\n{details}"  # brief COMPLET : description détaillée dans le message
+    # 🔎 Caractérisation fine CLIP (crop bbox, ~0,3-0,9 s) : attributs objectifs
+    ligne_caract = None
+    try:
+        _spec_c = __import__("importlib.util", fromlist=["util"]).spec_from_file_location(
+            "frigate_caract", f"{HOME}/frigate/frigate_caract.py")
+        _fc = __import__("importlib.util", fromlist=["util"]).module_from_spec(_spec_c)
+        _spec_c.loader.exec_module(_fc)
+        _box = (ev.get("data") or {}).get("box")
+        _att = (_fc.Caract.instance().voiture(photo, ev["id"], _box)
+                if label == "car" else
+                _fc.Caract.instance().personne(photo, ev["id"], _box))
+        if _att:
+            ligne_caract = _fc.ligne_brief(_att, label)
+            brief += f"\n{ligne_caract}"
+    except Exception as e:
+        print(f"[alerts] caractérisation KO: {str(e)[:60]}", file=sys.stderr)
     if historique:
         brief += f"\n{historique}"
     # Profil statistique : en tâche de fond avec la description détaillée
@@ -943,6 +959,29 @@ def _enrichissement_fond(env, desc_full, label, cam, plate, face,
                 fiche += f" {ligne_profil}."
         except Exception as e:
             print(f"[alerts] profils (fond) KO: {str(e)[:60]}", file=sys.stderr)
+        # fusion des attributs CLIP dans le profil (vote multi-vues)
+        try:
+            _spec_c = __import__("importlib.util", fromlist=["util"]).spec_from_file_location(
+                "frigate_caract", f"{HOME}/frigate/frigate_caract.py")
+            _fc = __import__("importlib.util", fromlist=["util"]).module_from_spec(_spec_c)
+            _spec_c.loader.exec_module(_fc)
+            _att = (_fc.Caract.instance()._cache.get(ev_id, {}) or {}).get(
+                "vehicule" if label == "car" else "personne")
+            if _att:
+                attrs = {k: v for k, v in _att.items()
+                         if not k.startswith("conf_") and v and k not in ("accessoires",)}
+                if label == "person" and _att.get("accessoires"):
+                    attrs["accessoires"] = ", ".join(a for a, _ in _att["accessoires"])
+                spec_p = __import__("importlib.util", fromlist=["util"]).spec_from_file_location(
+                    "frigate_profils", f"{HOME}/frigate/frigate_profils.py")
+                fp = __import__("importlib.util", fromlist=["util"]).module_from_spec(spec_p)
+                spec_p.loader.exec_module(fp)
+                cons = fp.enrich(ev_id, attrs)
+                if cons:
+                    fiche += " Caractéristiques profil : " + ", ".join(
+                        f"{k}={v}" for k, v in cons.items() if v)
+        except Exception as e:
+            print(f"[alerts] enrich profil KO: {str(e)[:60]}", file=sys.stderr)
         hindsight_store(env, fiche, cam, label, score)
     except Exception as e:
         print(f"[alerts] enrichissement fond KO: {str(e)[:80]}", file=sys.stderr)
@@ -1249,6 +1288,19 @@ def main():
                 lf.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [test] {brief}\n")
         return
     print("[alerts] watcher démarré")
+    # 🔎 précharge du modèle CLIP en tâche de fond (13 s sinon au 1er event)
+    def _precharge_clip():
+        try:
+            import importlib.util as _ilu2
+            _spec2 = _ilu2.spec_from_file_location(
+                "frigate_caract", f"{HOME}/frigate/frigate_caract.py")
+            _fc2 = _ilu2.module_from_spec(_spec2)
+            _spec2.loader.exec_module(_fc2)
+            _fc2.Caract.instance()
+            print("[alerts] CLIP préchargé ✔")
+        except Exception as e:
+            print(f"[alerts] précharge CLIP KO: {str(e)[:80]}", file=sys.stderr)
+    threading.Thread(target=_precharge_clip, daemon=True).start()
     while True:
         try:
             process_once()
