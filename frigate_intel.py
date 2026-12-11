@@ -50,6 +50,13 @@ def bonsai_text(prompt, env=None, max_tokens=400, timeout=120):
         payload = json.dumps({"model": model,
                               "messages": [{"role": "user", "content": prompt}],
                               "max_tokens": toks}).encode()
+        if "127.0.0.1:8080" in url:
+            # ⚡ thinking OFF : sinon le reasoning épuise les tokens et content
+            # reste vide (leçon du 11/12 — 44 s → 5 s et réponses réelles)
+            payload = json.dumps({"model": model,
+                                  "messages": [{"role": "user", "content": prompt}],
+                                  "max_tokens": toks,
+                                  "chat_template_kwargs": {"enable_thinking": False}}).encode()
         req = urllib.request.Request(url, data=payload, method="POST",
                                      headers={"Content-Type": "application/json",
                                               "Authorization": f"Bearer {key}"})

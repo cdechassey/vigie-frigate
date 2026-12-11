@@ -169,7 +169,8 @@ def telegram_send(env, text, photo_bytes=None, video_bytes=None, silent=False):
     return resp["result"].get("message_id"), None
 
 
-def ai_describe(env, snapshot_bytes, detail, plate, face, cam, plan, label=None, mode="full"):
+def ai_describe(env, snapshot_bytes, detail, plate, face, cam, plan, label=None, mode="full",
+                situation_ctx=None):
     if not snapshot_bytes:
         return None
     if detail == "concis":
@@ -253,6 +254,7 @@ def ai_describe(env, snapshot_bytes, detail, plate, face, cam, plan, label=None,
         "Tu surveilles en direct une propriété privée pour son propriétaire. "
         + (f"Plan des lieux :\n{plan}\n" if plan else "")
         + ctx_mem + continuite
+        + (situation_ctx or "")
         + task_ia + ctx
     )
     b64 = base64.b64encode(snapshot_bytes).decode()
@@ -704,6 +706,8 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
         for k in [k for k, s in situations.items() if now - s["t_last"] > 1800]:
             del situations[k]
         prec = situations.get(cle)
+        ras_flag = prec.get("ras") if prec else None       # dict AVANT conversion tuple
+        ras_t = prec.get("ras_t", 0) if prec else 0
         prec = (prec["n"], prec["t_last"], list(prec["cams"]), prec.get("debut")) \
             if prec else None
         continuation = prec and now - prec[1] <= fenetre
@@ -714,37 +718,90 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
             if cam not in situations[cle]["cams"]:
                 situations[cle]["cams"].append(cam)
             n, cams_vue = n + 1, situations[cle]["cams"]
-            duree = time.strftime("%Hh%M", time.localtime(t_last))
-            qui = face or plate or OBJ_FR.get(label, label)
-            brief = (f"↳ {emoji} Même {OBJ_FR.get(label, 'sujet')} : {qui} — {nom} "
-                     f"à {duree} ({n}ᵉ vue : {', '.join(cams_vue[-3:])})")
-            fiche = (f"Surveillance {nom} le {time.strftime('%d/%m/%Y à %Hh%M', time.localtime(now))} "
-                     f"— suite de situation {cle} (vue n°{n}, caméras {', '.join(cams_vue)}). "
-                     f"Objet {quoi} à {int(score*100)} %. Pas de nouvelle description : "
-                     f"même sujet déjà décrit à {premiere}.")
+            heure_c = time.strftime('%d/%m/%Y à %Hh%M', time.localtime(now))
+            # 🔇 RAS confirmé il y a < 30 min : sujet immobile, déjà vérifié par
+            # l'IA → SILENCE TOTAL (pas d'IA, pas de notification, pas de fiche ;
+            # l'audit trail suffit pour le watchdog). Coût : zéro.
+            if ras_flag and now - ras_t < 1800:
+                situations[cle]["ras_t"] = now
+                audit_trail(ev, "suite_ras")
+                return None
+            # Vérification IA : y a-t-il une ÉVOLUTION depuis la description
+            # précédente ? (photo + description complète — thinking off, ~6 s)
+            photo = fetch_snapshot(cam, ev["id"]) if settings.get("photo", True) else None
+            desc = None
+            if settings.get("description_ia", True) and photo:
+                sit_ctx = (f"\nCONTEXTE DE SUITE : ce sujet a déjà été signalé à {premiere} "
+                           f"(caméras : {', '.join(cams_list)}). Réponds EXACTEMENT avec ces "
+                           f"trois lignes, dans cet ordre :\n"
+                           f"CHANGEMENT: OUI ou NON (a-t-il BOUGÉ ou AGI depuis la dernière "
+                           f"observation — départ, arrivée, déplacement, changement de posture ? "
+                           f"Un sujet immobile qui reste à la même place = NON)\n"
+                           f"ACTION: une phrase max 25 mots décrivant ce qu'il fait MAINTENANT "
+                           f"(si CHANGEMENT: NON, écris RAS)\n"
+                           f"DETAILS: ce qui a changé (si NON, écris RAS)")
+                desc = ai_describe(env, photo, detail, plate, face, cam,
+                                   plan_texte(lieux, cam), label=label, mode="full",
+                                   situation_ctx=sit_ctx)
+            act, det, changement = None, None, None
+            if desc:
+                m_chg = re.search(r"CHANGEMENT\s*:\s*(OUI|NON)", desc, re.I)
+                m_act = re.search(r"ACTION\s*:\s*(.+?)(?=\n\s*DETAILS\s*:|\Z)",
+                                  desc, re.M | re.I | re.S)
+                m_det = re.search(r"DETAILS\s*:\s*([\s\S]+)\Z", desc, re.M | re.I)
+                if m_chg:
+                    changement = m_chg.group(1).upper()
+                if m_act:
+                    act = " ".join(m_act.group(1).split())
+                if m_det:
+                    det = m_det.group(1).strip()
+            # verrou structuré : CHANGEMENT: NON ou réponse RAS → silence
+            if (changement == "NON" or not act
+                    or act.strip().upper().startswith("RAS")):
+                # Aucune évolution → silence : pas de notification, pas de fiche
+                situations[cle]["ras"] = True
+                situations[cle]["ras_t"] = now
+                audit_trail(ev, "suite_ras")
+                return None
+            # ⚡ Une ÉVOLUTION existe → brief COMPLET (ACTION + DESCRIPTION DÉTAILLÉE)
+            situations[cle]["ras"] = False
+            fiche = (f"Surveillance {nom} le {heure_c} — suite de situation {cle} "
+                     f"(vue n°{n}, caméras {', '.join(cams_vue)}). Première "
+                     f"description à {premiere}. Objet {quoi} à {int(score*100)} %.")
+            if face:
+                fiche += f" Visage reconnu : {face}."
+            if plate:
+                fiche += f" Plaque lue : {plate}."
+            fiche += f"\n{det or act}"
+            body = act[0].upper() + act[1:]
+            if face:
+                body += f" — Visage reconnu : {face}"
+            if plate:
+                body += f" ; plaque : {plate}"
+            brief = f"{emoji} {nom} — {body}"
+            if det:
+                brief += f"\n{det}"
             meta = {"nouveaute": None, "face": face, "plate": plate, "cam": cam,
-                    "label": label, "score": score, "start_time": now,
-                    "continuation": True, "cle": cle}
-            return brief, None, fiche, meta
+                    "label": label, "score": score, "start_time": now, "cle": cle}
+            return brief, photo, fiche, meta
         situations[cle] = {"n": 1, "t_last": now, "cams": [cam],
                            "debut": time.strftime("%Hh%M", time.localtime(now))}
 
     photo = fetch_snapshot(cam, ev["id"]) if settings.get("photo", True) else None
-    # ⚡ ACTION-FIRST : l'alerte ne doit PAS attendre les 45 s de description
-    # exhaustive. Phrase d'action rapide (~1-2 s) pour Telegram ; la description
-    # détaillée part en tâche de fond vers Hindsight (_enrichissement_fond).
-    action, details, desc = None, None, None
+    # ⚡ UNE SEULE génération IA (thinking off → ~6 s) : la description complète
+    # alimente le brief Telegram COMPLET (ACTION + DETAILS) ET la fiche fond.
+    desc, details = None, None
     if settings.get("description_ia", True) and photo:
-        action = ai_describe(env, photo, detail, plate, face, cam,
-                             plan_texte(lieux, cam), label=label, mode="action")
+        desc = ai_describe(env, photo, detail, plate, face, cam,
+                           plan_texte(lieux, cam), label=label, mode="full")
 
     # Détection de nouveauté : véhicule jamais vu → 🆕 (l'apprentissage complet
     # se fera en tâche de fond avec la description détaillée)
     nouveaute = None
-    if action and label == "car":
+    if desc and label == "car":
         try:
             from frigate_intel import classify_known
-            est_nouveau, info = classify_known(action, "vehicules")
+            est_nouveau, info = classify_known(desc, "vehicules")
             if est_nouveau is True:
                 nouveaute = info
         except Exception as e:
@@ -759,7 +816,7 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
         elif face:
             q_hist = f"surveillance présence visage {face}"
         else:
-            q_hist = f"surveillance {OBJ_FR.get(label, label)} {nom} {(action or '')[:100]}"
+            q_hist = f"surveillance {OBJ_FR.get(label, label)} {nom} {(desc or '')[:100]}"
         occ = []
         for m in (hindsight_recall(q_hist, limit=6) or []):
             t = m.get("text", "") if isinstance(m, dict) else str(m)
@@ -777,10 +834,22 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
     except Exception as e:
         print(f"[alerts] historique KO: {str(e)[:60]}", file=sys.stderr)
 
-    # Brief : la phrase d'action est déjà générée (mode rapide) — nettoyage léger
-    if action:
-        action = re.sub(r"^\s*ACTION\s*:\s*", "", action.strip(), flags=re.I)
-        action = " ".join(action.split("\n")[0].split())  # une seule ligne
+    # Brief : extraire ACTION et DETAILS de la description complète
+    action = desc
+    if desc and re.search(r"^\s*ACTION\s*:", desc, re.M | re.I):
+        m_act = re.search(r"ACTION\s*:\s*(.+?)(?=\n\s*DETAILS\s*:|\Z)",
+                          desc, re.M | re.I | re.S)
+        m_det = re.search(r"DETAILS\s*:\s*([\s\S]+)\Z", desc, re.M | re.I)
+        if m_act:
+            action = " ".join(m_act.group(1).split())
+        if m_det:
+            details = m_det.group(1).strip()
+    if action and not re.search(r"^\s*ACTION\s*:", desc or "", re.M | re.I):
+        # pas de marqueurs ACTION/DETAILS → l'IA a répondu en prose : la 1re
+        # phrase sert d'action, tout le reste en details
+        parts = action.split("\n", 1)
+        action = " ".join(parts[0].split())
+        details = details or (parts[1].strip() if len(parts) > 1 else None)
     if action:
         body = action[0].upper() + action[1:]
     else:
@@ -792,6 +861,8 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
     if plate:
         body += f" ; plaque : {plate}"
     brief = f"{emoji} {nom} — {body}"
+    if details:
+        brief += f"\n{details}"  # brief COMPLET : description détaillée dans le message
     if historique:
         brief += f"\n{historique}"
     # Profil statistique : en tâche de fond avec la description détaillée
@@ -812,13 +883,13 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
         fiche += f" {historique}."
     if nouveaute:
         fiche += " Véhicule JAMAIS VU sur la propriété (première apparition)."
-    fiche += f"\n{action}" if action else "\nPas de description IA disponible. (détails en fond)"
-    # ⚡ Tâche de fond : description exhaustive (~45 s) + profil + fiche complète
-    if settings.get("description_ia", True) and photo:
+    fiche += f"\n{details or action}" if (details or action) else "\nPas de description IA disponible."
+    # ⚡ Tâche de fond : apprentissage + profil visuel + fiche complète
+    # (la description IA est déjà là — plus d'appel Bonsai redondant ici)
+    if desc:
         _bg = threading.Thread(
             target=_enrichissement_fond, daemon=True, args=(
-                env, photo, detail, plate, face, cam, plan_texte(lieux, cam),
-                label, ev.get("id"), fiche, score), kwargs={})
+                env, desc, label, cam, plate, face, ev.get("id"), fiche, score))
         _bg.start()
 
     # Présence famille : visage reconnu → mémoire + journal de présence (silencieux)
@@ -845,20 +916,12 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
     return brief, photo, fiche, meta
 
 
-def _enrichissement_fond(env, photo, detail, plate, face, cam, plan, label,
+def _enrichissement_fond(env, desc_full, label, cam, plate, face,
                          ev_id, fiche_sync, score):
-    """⚡ Tâche de fond (thread daemon) : description EXHAUSTIVE de l'image
-    (~45 s, max_tokens 3000), apprentissage du véhicule, profil visuel,
-    puis fiche complète dans Hindsight. L'alerte Telegram est déjà partie
-    avec la phrase d'action rapide — zéro attente utilisateur."""
+    """⚡ Tâche de fond : apprentissage du véhicule + profil visuel + fiche
+    complète dans Hindsight. La description IA est déjà générée
+    synchronement pour le brief — AUCUN appel Bonsai ici (zéro délai)."""
     try:
-        desc_full = ai_describe(env, photo, detail, plate, face, cam, plan,
-                                label=label, mode="full")
-        details = desc_full
-        if desc_full and re.search(r"^\s*DETAILS\s*:", desc_full, re.M | re.I):
-            m = re.search(r"DETAILS\s*:\s*([\s\S]+)\Z", desc_full, re.M | re.I)
-            details = m.group(1).strip() if m else desc_full
-        # apprentissage véhicule (description complète = meilleurs attributs)
         if desc_full and label == "car":
             try:
                 from frigate_intel import classify_known, learn_object
@@ -867,7 +930,6 @@ def _enrichissement_fond(env, photo, detail, plate, face, cam, plan, label,
                     learn_object(info, "vehicules")
             except Exception as e:
                 print(f"[alerts] apprentissage KO: {str(e)[:60]}", file=sys.stderr)
-        # profil visuel (ré-identification + attributs)
         fiche = fiche_sync
         try:
             import importlib.util as _ilu
@@ -881,8 +943,6 @@ def _enrichissement_fond(env, photo, detail, plate, face, cam, plan, label,
                 fiche += f" {ligne_profil}."
         except Exception as e:
             print(f"[alerts] profils (fond) KO: {str(e)[:60]}", file=sys.stderr)
-        if details:
-            fiche += f"\n{details}"
         hindsight_store(env, fiche, cam, label, score)
     except Exception as e:
         print(f"[alerts] enrichissement fond KO: {str(e)[:80]}", file=sys.stderr)
