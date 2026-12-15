@@ -14,6 +14,7 @@ import base64
 import subprocess
 import tempfile
 import urllib.request
+import websocket  # websocket-client : /ws Frigate pour les alertes temps réel
 import contextlib
 import threading
 
@@ -1310,13 +1311,55 @@ def main():
         except Exception as e:
             print(f"[alerts] précharge CLIP KO: {str(e)[:80]}", file=sys.stderr)
     threading.Thread(target=_precharge_clip, daemon=True).start()
-    while True:
+    # 🎯 Alertes pilotées par les DÉTECTIONS Frigate en temps réel : le
+    # websocket /ws publie un topic « events » dès que Frigate détecte un
+    # objet — le traitement (brief, CLIP, LPR, Hindsight) part immédiatement,
+    # sans attendre la fin de l'événement ni un cycle de polling. Un filet de
+    # sécurité (60 s) rattrape tout ce qui aurait pu être manqué pendant une
+    # coupure websocket / restart.
+    _proc_lock = threading.Lock()
+    _last_run = {"t": 0.0}
+
+    def _process_safe(force=False):
+        if not force and time.time() - _last_run["t"] < 1.5:
+            return
+        if not _proc_lock.acquire(blocking=False):
+            return
         try:
+            _last_run["t"] = time.time()
             process_once()
         except Exception as e:
             print(f"[alerts] {str(e)[:120]}", file=sys.stderr)
-            time.sleep(10)
-        time.sleep(5)
+        finally:
+            _proc_lock.release()
+
+    def _ws_watcher():
+        while True:
+            try:
+                wsc = websocket.create_connection("ws://127.0.0.1:5000/ws", timeout=10)
+                wsc.settimeout(60)
+                print("[alerts] websocket Frigate connecté — alertes en temps réel")
+                while True:
+                    try:
+                        m = wsc.recv()
+                    except websocket.WebSocketTimeoutException:
+                        _process_safe(force=True)  # filet toutes les 60 s
+                        continue
+                    try:
+                        d = json.loads(m)
+                    except Exception:
+                        continue
+                    if d.get("topic") in ("events", "reviews"):
+                        time.sleep(2)  # laisse Frigate poser le snapshot
+                        _process_safe()
+            except Exception as e:
+                print(f"[alerts] ws reconnect: {str(e)[:60]}", file=sys.stderr)
+                time.sleep(5)
+
+    threading.Thread(target=_ws_watcher, daemon=True).start()
+    while True:
+        _process_safe(force=True)
+        time.sleep(60)
 
 
 if __name__ == "__main__":
