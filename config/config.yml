@@ -13,7 +13,7 @@ record:
 
 semantic_search:
   enabled: true
-  reindex: true
+  reindex: false
 
 audio_transcription:
   enabled: true
@@ -23,9 +23,20 @@ audio_transcription:
   device: CPU  # le GPU est saturé par Bonsai (libcublas) ; small CPU suffit
 
 detectors:
-  cpu0:
-    type: cpu
-    num_threads: 3
+  ov:
+    type: openvino
+    device: CPU
+    num_threads: 4
+
+model:
+  model_type: yolo-generic
+  path: /config/model_cache/yolov9-t-640.onnx
+  width: 640
+  height: 640
+  input_tensor: nchw
+  input_dtype: float
+  input_pixel_format: rgb
+  labelmap_path: /labelmap/coco-80.txt
 
 ffmpeg:
   hwaccel_args: -hwaccel none
@@ -65,7 +76,7 @@ cameras:
       width: 896
       height: 512
     objects:
-      track: [person, car, cat, dog, license_plate]
+      track: [person, car, cat, dog, truck, bus, motorcycle, bicycle, bird]
     lpr:
       enabled: true
       enhancement: 1
@@ -82,7 +93,7 @@ cameras:
       width: 1280
       height: 720
     objects:
-      track: [person, car, cat, dog, license_plate]
+      track: [person, car, cat, dog, truck, bus, motorcycle, bicycle, bird]
     lpr:
       enabled: true
       enhancement: 1
@@ -110,7 +121,7 @@ cameras:
       width: 1536
       height: 576
     objects:
-      track: [person, car, cat, dog, license_plate]
+      track: [person, car, cat, dog, truck, bus, motorcycle, bicycle, bird]
     lpr:
       enabled: true
       enhancement: 1
@@ -136,7 +147,7 @@ cameras:
       width: 1280
       height: 720
     objects:
-      track: [person, car, cat, dog, license_plate]
+      track: [person, car, cat, dog, truck, bus, motorcycle, bicycle, bird]
     lpr:
       enabled: true
       enhancement: 1
@@ -165,7 +176,7 @@ cameras:
       width: 896
       height: 512
     objects:
-      track: [person, car, cat, dog, license_plate]
+      track: [person, car, cat, dog, truck, bus, motorcycle, bicycle, bird]
     lpr:
       enabled: true
       enhancement: 1
@@ -182,7 +193,7 @@ cameras:
       width: 896
       height: 512
     objects:
-      track: [person, car, cat, dog, license_plate]
+      track: [person, car, cat, dog, truck, bus, motorcycle, bicycle, bird]
     lpr:
       enabled: false   # OSD 'poulailler' non désactivable sur ce canal → faux LPR ; cam_104_zoom prend le relais
       enhancement: 1

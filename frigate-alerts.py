@@ -474,6 +474,12 @@ def wait_plate_or_face(cam, event_id, want_plate, want_face, tries=4):
         data = ev.get("data") or {}
         sl = ev.get("sub_label") or data.get("sub_label")
         subs = sl if isinstance(sl, list) else ([sl] if isinstance(sl, str) else [])
+        # LPR 0.18 : la plaque inconnue arrive dans recognized_license_plate
+        rlp = data.get("recognized_license_plate")
+        if isinstance(rlp, list):
+            subs += [x for x in rlp if isinstance(x, str)]
+        elif isinstance(rlp, str) and rlp.strip():
+            subs.append(rlp)
         plate_seen = any(re.match(r"^[A-Z0-9]{2}[- ]?\d{3}[ -]?[A-Z0-9]{2}$", str(s))
                          for s in subs)
         face_seen = any(isinstance(s, str) and not plate_seen for s in subs) and label_is_person(data)
@@ -688,9 +694,12 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
                 face = s
     if label == "car" and settings.get("plaque", True) and not plate:
         data = ev.get("data", {})
-        rp = data.get("recognized_plate") or data.get("plates") or []
+        rp = (data.get("recognized_license_plate") or data.get("recognized_plate")
+              or data.get("plates") or [])
+        if isinstance(rp, str) and rp.strip():
+            rp = [rp]
         if isinstance(rp, list) and rp:
-            plate = (rp[0].get("label") if isinstance(rp[0], dict) else rp[0])
+            plate = (rp[0].get("label") if isinstance(rp[0], dict) else str(rp[0]))
 
     # ── Situations : une personne/véhicule qui passe de cam en cam = UN message ──
     now = ev.get("start_time", time.time())
