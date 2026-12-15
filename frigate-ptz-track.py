@@ -207,24 +207,28 @@ async def tracer(cam, cfg, user, password):
             await asyncio.sleep(0.35)
             await ptz.Stop({"ProfileToken": ptoken})
             await asyncio.sleep(0.5)
-        # 4) zoom adaptatif (SetZoomFocus CGI, absolu)
+        # 4) zoom adaptatif (ONVIF, impulsions relatives — le SetZoomFocus
+        #    absolu CGI ne fonctionne pas sur les TrackMix, testé le 15/12)
         if aire < ZOOM_CIBLE[0] and zoom_pos < cfg["zoom_max"]:
-            zoom_pos = min(zoom_pos + 700, cfg["zoom_max"])
-            zoom_set(ip, token, zoom_pos)
+            mv.Velocity = {"PanTilt": {"x": 0.0, "y": 0.0}, "Zoom": {"x": 0.4}}
+            await ptz.ContinuousMove(mv)
+            await asyncio.sleep(0.6)
+            await ptz.Stop({"ProfileToken": ptoken})
+            zoom_pos += 700  # estimation pour la logique de borne
             await asyncio.sleep(1.2)
         elif aire > ZOOM_CIBLE[1] and zoom_pos > cfg["zoom_min"]:
-            zoom_pos = max(zoom_pos - 500, cfg["zoom_min"])
-            zoom_set(ip, token, zoom_pos)
+            mv.Velocity = {"PanTilt": {"x": 0.0, "y": 0.0}, "Zoom": {"x": -0.3}}
+            await ptz.ContinuousMove(mv)
+            await asyncio.sleep(0.6)
+            await ptz.Stop({"ProfileToken": ptoken})
+            zoom_pos -= 500
 
     if placquée:
         log(f"[{cam}] 🔖 PLAQUE LUE : {placquée} ({time.time()-t0:.0f} s)")
     else:
         log(f"[{cam}] pas de plaque lue (timeout ou départ)")
-    # retour : dézoom vers la position d'avant tracking
-    try:
-        zoom_set(ip, token, zoom_avant)
-    except Exception:
-        pass
+    # retour : pas de dézoom absolu possible (SetZoomFocus inopérant sur
+    # TrackMix) → le PTZGuard (300 s) et la position guard reprennent la main
     # GotoPreset retour (vue par défaut = premier preset si 'home' absent)
     try:
         await ptz.GotoHomePosition({"ProfileToken": ptoken})
