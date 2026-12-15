@@ -76,7 +76,7 @@ cameras:
       width: 896
       height: 512
     objects:
-      track: [person, car, cat, dog, truck, bus, motorcycle, bicycle, bird]
+      track: [person, car, cat, dog, motorcycle, bicycle, bird]
     lpr:
       enabled: true
       enhancement: 1
@@ -93,10 +93,16 @@ cameras:
       width: 1280
       height: 720
     objects:
-      track: [person, car, cat, dog, truck, bus, motorcycle, bicycle, bird]
+      track: [person, car, cat, dog, motorcycle, bicycle, bird]
     lpr:
       enabled: true
       enhancement: 1
+    onvif:
+      host: 192.168.0.104
+      port: 8000
+      user: "{FRIGATE_RTSP_USER}"
+      password: "{FRIGATE_RTSP_PASSWORD}"
+      tls_insecure: false
     snapshots:
       enabled: true
       quality: 95
@@ -121,7 +127,7 @@ cameras:
       width: 1536
       height: 576
     objects:
-      track: [person, car, cat, dog, truck, bus, motorcycle, bicycle, bird]
+      track: [person, car, cat, dog, motorcycle, bicycle, bird]
     lpr:
       enabled: true
       enhancement: 1
@@ -147,7 +153,7 @@ cameras:
       width: 1280
       height: 720
     objects:
-      track: [person, car, cat, dog, truck, bus, motorcycle, bicycle, bird]
+      track: [person, car, cat, dog, motorcycle, bicycle, bird]
     lpr:
       enabled: true
       enhancement: 1
@@ -176,7 +182,7 @@ cameras:
       width: 896
       height: 512
     objects:
-      track: [person, car, cat, dog, truck, bus, motorcycle, bicycle, bird]
+      track: [person, car, cat, dog, motorcycle, bicycle, bird]
     lpr:
       enabled: true
       enhancement: 1
@@ -193,10 +199,16 @@ cameras:
       width: 896
       height: 512
     objects:
-      track: [person, car, cat, dog, truck, bus, motorcycle, bicycle, bird]
+      track: [person, car, cat, dog, motorcycle, bicycle, bird]
     lpr:
-      enabled: false   # OSD 'poulailler' non désactivable sur ce canal → faux LPR ; cam_104_zoom prend le relais
+      enabled: true   # OSD « poulailler » désactivé côté caméra le 15/12 (fin des fausses plaques)
       enhancement: 1
+    onvif:
+      host: 192.168.0.147
+      port: 8000
+      user: "{FRIGATE_RTSP_USER}"
+      password: "{FRIGATE_RTSP_PASSWORD}"
+      tls_insecure: false
     snapshots:
       enabled: true
       quality: 95
