@@ -89,15 +89,22 @@ def cgi(ip, item, token):
         return json.loads(r.read())
 
 
-def cgi_login(ip):
+def cgi_login(ip, tentatives=3):
     user, password = creds()
-    body = json.dumps([{"cmd": "Login", "action": 0,
-                        "param": {"User": {"userName": user, "password": password}}}]).encode()
-    req = urllib.request.Request(f"https://{ip}/cgi-bin/api.cgi?cmd=Login",
-                                 data=body, method="POST",
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return json.loads(r.read())[0]["value"]["Token"]["name"]
+    for i in range(tentatives):
+        try:
+            body = json.dumps([{"cmd": "Login", "action": 0,
+                                "param": {"User": {"userName": user, "password": password}}}]).encode()
+            req = urllib.request.Request(f"https://{ip}/cgi-bin/api.cgi?cmd=Login",
+                                         data=body, method="POST",
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read())[0]["value"]["Token"]["name"]
+        except Exception as e:
+            if i == tentatives - 1:
+                raise
+            log(f"login CGI {ip} échec ({str(e)[:60]}) — nouvelle tentative")
+            time.sleep(3)
 
 
 def zoom_get(ip, token):
@@ -115,6 +122,19 @@ def event_actif(cam):
     evs = http_json(f"{FRIGATE}/api/events?camera={cam}&label=car&limit=5")
     for ev in evs:
         if ev.get("end_time") is None and ev.get("data", {}).get("box"):
+            return ev
+    return None
+
+
+def event_recent(cam, max_age=25):
+    """Dernier event car récent même TERMINÉ (la bbox est figée mais utilisable) :
+    indispensable pour les passages rapides — pendant le saut preset (3 s),
+    la voiture quitte le champ télé et l'event se termine avant le 1er servo."""
+    evs = http_json(f"{FRIGATE}/api/events?camera={cam}&label=car&limit=5")
+    now = time.time()
+    for ev in evs:
+        st = ev.get("start_time") or 0
+        if now - st <= max_age and ev.get("data", {}).get("box"):
             return ev
     return None
 
@@ -183,8 +203,10 @@ async def tracer(cam, cfg, user, password):
         placquée = plaque_lue(events)
         if placquée:
             break
-        # 2) bbox de la voiture sur le canal zoom (ou wide en repli)
-        ev = event_actif(zoom_cam) or event_actif(cam)
+        # 2) bbox de la voiture : event actif d'abord, sinon event récent
+        #    (même terminé < 25 s) — un passage rapide ne doit pas casser le suivi
+        ev = (event_actif(zoom_cam) or event_actif(cam)
+              or event_recent(zoom_cam) or event_recent(cam))
         if not ev:
             log(f"[{cam}] voiture plus trackée — fin")
             break
