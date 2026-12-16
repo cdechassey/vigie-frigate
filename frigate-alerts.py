@@ -308,7 +308,61 @@ def ai_describe(env, snapshot_bytes, detail, plate, face, cam, plan, label=None,
         return None
 
 
-def fetch_snapshot(cam, event_id):
+def annotate_snapshot(photo_bytes, ev):
+    """Dessine la boîte de détection Frigate (data.box) sur le snapshot.
+    Les coins de la box peuvent être inversés (x2<x1 / y2<y1) → min/max.
+    Retourne les bytes annotés (ou photo_bytes inchangés si pas de box)."""
+    if not photo_bytes:
+        return photo_bytes
+    box = (ev.get("data") or {}).get("box")
+    label = ev.get("label") or "?"
+    score = (ev.get("data") or {}).get("score") or 0
+    if not box or len(box) != 4:
+        return photo_bytes
+    try:
+        import io
+        from PIL import Image, ImageDraw, ImageFont
+        im = Image.open(io.BytesIO(photo_bytes)).convert("RGB")
+        W, H = im.size
+        # Format Frigate : box = [x, y, largeur, hauteur] (normalisées 0-1).
+        # Confirmé par recoupement sur la boîte verte native Frigate.
+        x, y, w, h = box
+        left = int(x * W)
+        top = int(y * H)
+        right = int((x + w) * W)
+        bottom = int((y + h) * H)
+        left, top, right, bottom = max(0, left), max(0, top), min(W - 1, right), min(H - 1, bottom)
+        if right - left < 6 or bottom - top < 6:
+            return photo_bytes  # boîte trop petite pour un trait net
+        d = ImageDraw.Draw(im)
+        color = (255, 90, 90)
+        d.rectangle([left, top, right, bottom], outline=color, width=3)
+        txt = f"{label} {int(score * 100)}%"
+        try:
+            font = ImageFont.truetype(
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", max(14, H // 30))
+        except Exception:
+            try:
+                font = ImageFont.load_default(size=14)
+            except Exception:
+                font = ImageFont.load_default()
+        try:
+            b = d.textbbox((0, 0), txt, font=font)
+            tw, th = b[2] - b[0], b[3] - b[1]
+        except AttributeError:
+            tw, th = d.textsize(txt, font=font)
+        ly = max(2, top - th - 5)
+        d.rectangle([left, ly, left + tw + 4, ly + th + 4], fill=color)
+        d.text((left + 2, ly + 1), txt, fill=(255, 255, 255), font=font)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=92)
+        return buf.getvalue()
+    except Exception as e:
+        print(f"[alerts] annotation box: {str(e)[:60]}", file=sys.stderr)
+        return photo_bytes
+
+
+def fetch_snapshot(cam, event_id, ev=None):
     # Frigate 0.18 : snapshot d'événement = /api/events/{id}/snapshot.jpg
     # (l'ancienne URL /api/{cam}/{id}/snapshot.jpg matche /{camera}/{label}/
     #  et renvoie un placeholder noir)
@@ -319,7 +373,7 @@ def fetch_snapshot(cam, event_id):
         # garde-fou : image quasi noire = placeholder
         if len(data) == 15027:  # taille exacte du placeholder noir observée
             return None
-        return data
+        return annotate_snapshot(data, ev) if ev is not None else data
     except Exception:
         return None
 
@@ -639,7 +693,7 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
     # texte factuel + photo de contexte, JAMAIS de description IA de l'image.
     if label == "speech":
         t0 = ev.get("start_time", time.time())
-        photo_son = fetch_snapshot(cam, ev["id"]) if settings.get("photo", True) else None
+        photo_son = fetch_snapshot(cam, ev["id"], ev) if settings.get("photo", True) else None
         # Transcription whisper : le contenu réel de ce qui a été dit
         transcript = transcribe_speech(ev["id"])
         # Identification du locuteur par empreinte vocale (profils consolides
@@ -738,7 +792,7 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
                 return None
             # Vérification IA : y a-t-il une ÉVOLUTION depuis la description
             # précédente ? (photo + description complète — thinking off, ~6 s)
-            photo = fetch_snapshot(cam, ev["id"]) if settings.get("photo", True) else None
+            photo = fetch_snapshot(cam, ev["id"], ev) if settings.get("photo", True) else None
             desc = None
             if settings.get("description_ia", True) and photo:
                 sit_ctx = (f"\nCONTEXTE DE SUITE : ce sujet a déjà été signalé à {premiere} "
@@ -797,7 +851,7 @@ def build_brief(ev, settings, env, lieux, prefix="", state=None):
         situations[cle] = {"n": 1, "t_last": now, "cams": [cam],
                            "debut": time.strftime("%Hh%M", time.localtime(now))}
 
-    photo = fetch_snapshot(cam, ev["id"]) if settings.get("photo", True) else None
+    photo = fetch_snapshot(cam, ev["id"], ev) if settings.get("photo", True) else None
     # ⚡ UNE SEULE génération IA (thinking off → ~6 s) : la description complète
     # alimente le brief Telegram COMPLET (ACTION + DETAILS) ET la fiche fond.
     desc, details = None, None
