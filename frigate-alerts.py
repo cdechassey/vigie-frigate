@@ -337,6 +337,7 @@ def annotate_snapshot(photo_bytes, ev):
         d = ImageDraw.Draw(im)
         color = (255, 90, 90)
         d.rectangle([left, top, right, bottom], outline=color, width=3)
+        # étiquette SOUS la boîte (demande de Cyril) ; repli au-dessus si bord bas
         txt = f"{label} {int(score * 100)}%"
         try:
             font = ImageFont.truetype(
@@ -351,7 +352,9 @@ def annotate_snapshot(photo_bytes, ev):
             tw, th = b[2] - b[0], b[3] - b[1]
         except AttributeError:
             tw, th = d.textsize(txt, font=font)
-        ly = max(2, top - th - 5)
+        ly = bottom + 4
+        if ly + th + 4 > H - 1:
+            ly = max(2, top - th - 5)
         d.rectangle([left, ly, left + tw + 4, ly + th + 4], fill=color)
         d.text((left + 2, ly + 1), txt, fill=(255, 255, 255), font=font)
         buf = io.BytesIO()
